@@ -1,6 +1,6 @@
 {
   "keywords": [
-    "母乳喂养"
+    "母乳喂养","纯奶粉喂养","奶粉喂养","母乳转奶粉"
   ],
   "sort": "general",
   "timezone": "Asia/Shanghai",
@@ -30,5 +30,10 @@
   "continuous_daily": false,
   "requests_per_run": 90,
   "rolling_requests_limit": 3000,
-  "total_research_path": "totalresearch.xlsx"
+  "total_research_path": "totalresearch.xlsx",
+  "auto_restart_batches": true,
+  "batch_rest_seconds": [
+    9000,
+    10800
+  ]
 }

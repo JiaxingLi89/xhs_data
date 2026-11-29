@@ -150,7 +150,7 @@ class RollingTests(unittest.IsolatedAsyncioTestCase):
             output = io.StringIO()
             with contextlib.redirect_stdout(output):
                 await collect(self.config, self.store, 'run')
-            self.assertIn('新增完成 5 篇', output.getvalue())
+            self.assertIn('本批完成 5 篇', output.getvalue())
             self.assertIn('本批笔记处理名额已用完', output.getvalue())
             before = len(self.adapter.calls)
             with contextlib.redirect_stdout(io.StringIO()):

@@ -24,6 +24,8 @@ class Config:
     daily_requests_formal: int = 300
     quota_mode: str = "daily"
     continuous_daily: bool = False
+    auto_restart_batches: bool = False
+    batch_rest_seconds: list = field(default_factory=lambda: [9000, 10800])
     requests_per_run: int = 30
     rolling_requests_limit: int = 3000
     notes_per_run: int = 5
@@ -55,6 +57,11 @@ class Config:
             raise SetupError("配置文件无效，请检查 config.json 的字段和值。") from exc
 
     def validate(self):
+        if type(self.auto_restart_batches) is not bool or (self.auto_restart_batches and (self.continuous_daily or self.quota_mode != "daily")):
+            raise ValueError("auto_restart_batches requires non-continuous daily mode")
+        bounds = self.batch_rest_seconds
+        if not isinstance(bounds, list) or len(bounds) != 2 or any(type(v) is not int for v in bounds) or not 1 <= bounds[0] <= bounds[1]:
+            raise ValueError("batch_rest_seconds")
         if type(self.continuous_daily) is not bool or (self.continuous_daily and self.quota_mode != "daily"):
             raise ValueError("continuous_daily requires daily quota mode")
         if self.quota_mode not in {"daily", "rolling"}:

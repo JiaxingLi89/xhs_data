@@ -74,6 +74,7 @@ def doctor(config):
 
 def quota_report(store, config, now):
     report = store.quota_status(now, config)
+    report["automatic_batches"] = store.get("automatic_batches")
     release = report["next_release_at"]
     report["next_release_local"] = (datetime.fromtimestamp(release, ZoneInfo(config.timezone)).isoformat()
                                     if release is not None else None)
@@ -158,8 +159,10 @@ async def collect(config, store, command, scheduled=False):
             print("当前配额与异常状态：" + json.dumps(quota_report(store, config, clock.now()), ensure_ascii=False))
             if config.continuous_daily:
                 print("持续运行模式会自动等待每日额度；本次已因上述原因结束。审核、登录或异常处理后需手动运行；额度释放不会解除暂停。")
-            else:
+            elif not config.auto_restart_batches:
                 print("额度释放时间不代表可以解除暂停；下一批需手动运行，并继续遵守等待与冷却。")
+
+    return reason
 
 
 async def demo(config):
@@ -167,7 +170,7 @@ async def demo(config):
     directory = config.root / "demo_output" / datetime.now().strftime("%Y%m%d-%H%M%S-%f")
     directory.mkdir(parents=True, mode=0o700)
     config = dataclasses.replace(config, root=directory, keywords=["模拟研究关键词"], stage="pilot",
-                                 data_dir="data", export_dir="exports", continuous_daily=False)
+                                 data_dir="data", export_dir="exports", continuous_daily=False, auto_restart_batches=False)
     clock = FakeClock()
     with process_lock(config.state_dir):
         store = Store(config.state_dir, migration_locked=True)
@@ -248,6 +251,9 @@ def main(argv=None):
             finally:
                 store.close()
             return 0
+        from .batches import wake_existing, automatic_collect
+        if args.command == "run" and not args.scheduled and wake_existing(config.state_dir):
+            return 0
         with process_lock(config.state_dir):
             store = Store(config.state_dir, migration_locked=True)
             try:
@@ -263,7 +269,10 @@ def main(argv=None):
                 elif args.command == "promote":
                     promote(args.config.resolve(), config, store, args.reviewed_notes)
                 else:
-                    asyncio.run(collect(config, store, args.command, getattr(args, "scheduled", False)))
+                    if config.auto_restart_batches and not getattr(args, "scheduled", False):
+                        asyncio.run(automatic_collect(config, store, args.command, collect))
+                    else:
+                        asyncio.run(collect(config, store, args.command, getattr(args, "scheduled", False)))
             finally:
                 store.close()
         return 0
