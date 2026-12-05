@@ -66,7 +66,7 @@ class RequestGate:
                            self.config.timezone, self.store.complete_count()))
             await self.clock.sleep(min(30, remaining))
 
-    async def call(self, kind, operation, note_id=None, key=""):
+    async def call(self, kind, operation, note_id=None, key="", *, is_ready=None):
         self.preflight()
         if not self.config.continuous_daily and note_id and note_id not in self.run_notes and len(self.run_notes) >= self.config.notes_per_run:
             raise StopRun("per_run_note_limit")
@@ -75,6 +75,12 @@ class RequestGate:
             self.store.pause(self.clock.now(), "network_retry_exhausted")
             raise StopRun("network_retry_exhausted")
         await self.wait(kind)
+        # The login page can change during the request interval. Check locally
+        # before reserving quota so a withdrawn login never counts as a request.
+        if is_ready is not None:
+            if not await is_ready():
+                return False
+            self.preflight()
         now = self.clock.now()
         interval = random.uniform(*self.config.request_interval_seconds)
         request_id = self.store.reserve_request(local_day(now, self.config.timezone), now, kind, note_id, self.config, now + interval)
@@ -107,9 +113,7 @@ class RequestGate:
         except ProtocolError as exc:
             exc.diagnostic.setdefault("stage", "request")
             exc.diagnostic.update(request_kind=kind, request_id=request_id)
-            self.store.set("last_protocol_error", {"at": self.clock.now(), **exc.diagnostic})
-            self.store.finish_request(request_id, "protocol_error")
-            self.store.pause(self.clock.now(), "protocol_error")
+            self.store.pause_protocol_error(self.clock.now(), exc.diagnostic, request_id=request_id)
             raise
         except BaseException:
             self.store.finish_request(request_id, "interrupted")
@@ -134,29 +138,36 @@ class SessionManager:
             await self.adapter.open()
             self.opened = True
 
-    async def check(self):
+    async def check(self, *, after_web_login=False):
         async def check_current_cookies():
             await self.adapter.sync_cookies()
-            return await self.adapter.check_auth()
-        return await self.gate.call("auth_check", check_current_cookies)
+            try:
+                return await self.adapter.check_auth()
+            except ProtocolError as exc:
+                if after_web_login:
+                    exc.diagnostic["web_login_observed"] = True
+                raise
+
+        is_ready = self.adapter.login_candidate if after_web_login else None
+        return await self.gate.call("auth_check", check_current_cookies, is_ready=is_ready)
 
     async def ensure_ready(self, manual=False):
         self.gate.preflight()
-        if self.store.get("auth_waiting", False) and not manual:
+        waiting_for_login = self.store.get("auth_waiting", False)
+        if waiting_for_login and not manual:
             raise StopRun("waiting_for_login: run login")
         await self.open()
-        # Inspect the shared cookie jar locally; absence cannot authenticate.
-        # Existing credentials still require server verification and may be refreshed once.
-        for _ in range(2):
-            if not await self.adapter.has_auth_credentials():
-                self.notify("未发现完整登录凭证，跳过无效登录检查；准备按现有限速打开登录页面。")
-                break
-            try:
-                await self.check()
-                self.store.set("auth_waiting", False)
-                return
-            except AuthExpired:
-                pass
+        if not waiting_for_login:
+            for _ in range(2):
+                if not await self.adapter.has_auth_credentials():
+                    self.notify("未发现完整登录凭证，准备按现有限速打开登录页面。")
+                    break
+                try:
+                    await self.check()
+                    self.store.set("auth_waiting", False)
+                    return
+                except AuthExpired:
+                    pass
         if self.auth_recoveries >= 1:
             self.store.set("auth_waiting", True)
             raise StopRun("login_failed_again")
@@ -169,26 +180,29 @@ class SessionManager:
         if not manual:
             self.store.set("auto_login_day", day)
         await self.gate.call("login_page", self.adapter.show_login)
-        self.notify("小红书需要登录：请在打开的浏览器中扫码，程序最多等待10分钟。")
+        await self._wait_for_web_login()
+        with self.store.transaction():
+            self.store.set("auth_waiting", False)
+            self.store.event(self.clock.now(), "login_restored")
+        self.notify("服务端已确认登录，继续原任务。")
+
+    async def _wait_for_web_login(self):
         expires = min(self.clock.now() + self.config.login_wait_seconds, self.gate.deadline)
+        self.notify(f"等待手机确认。请在专用浏览器中扫码并在手机上确认登录，最长等待 {self.config.login_wait_seconds} 秒。")
         while self.clock.now() < expires:
             self.gate.preflight()
-            # DOM / cookie inspection only; this method must never issue HTTP requests.
             try:
-                candidate = await self.adapter.login_candidate()
+                if await self.adapter.login_candidate():
+                    self.notify("网页已显示登录，等待服务端校验。")
+                    if await self.check(after_web_login=True):
+                        return
+                    self.notify("网页登录状态已变化，继续等待手机确认。")
             except RiskBlocked as exc:
                 self.store.pause(self.clock.now(), str(exc), self.clock.now() + exc.cooldown)
                 raise
-            if candidate:
-                try:
-                    await self.check()
-                except AuthExpired:
-                    raise StopRun("login_not_confirmed")
-                self.store.set("auth_waiting", False)
-                self.store.event(self.clock.now(), "login_restored")
-                self.notify("登录已确认，继续原任务；配额和暂停状态保持有效。")
-                return
-            await self.clock.sleep(min(3, expires - self.clock.now()))
+            except AuthExpired as exc:
+                raise StopRun("login_not_confirmed") from exc
+            await self.clock.sleep(max(0, min(3, expires - self.clock.now())))
         raise StopRun("login_wait_timeout")
 
     async def call(self, kind, operation, note_id=None, key=""):

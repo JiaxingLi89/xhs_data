@@ -40,7 +40,8 @@ def filtered_tables(tables):
     note_header = tables['notes'][0]
     id_index = note_header.index('note_id')
     flag_index = note_header.index('exclude_confirmed_promotion')
-    included = {row[id_index] for row in tables['notes'][1:] if not row[flag_index]}
+    included = {row[id_index] for row in tables['notes'][1:]
+                if str(row[flag_index]).lower() not in ('1', 'true')}
     return {name: [rows[0]] + [row for row in rows[1:] if row[rows[0].index('note_id')] in included]
             for name, rows in tables.items()}
 
@@ -100,6 +101,10 @@ def export_data(store, config, now, demo=False):
     directory.mkdir(parents=True, mode=0o700)
     with store.transaction():
         tables = sheets(store)
+        if config.monthly_sampling is not None:
+            from .monthly import sample_tables, summary, candidate_records
+            tables = sample_tables(store, config, tables)
+            monthly_report, monthly_candidates = summary(store), candidate_records(store)
         filtered = filtered_tables(tables)
         identity_status = store.identity_status()
         identity_jobs = [dict(row) for row in store.db.execute(
@@ -111,7 +116,7 @@ def export_data(store, config, now, demo=False):
     write_tables(directory, tables)
     write_tables(directory / 'without_confirmed_promotion', filtered)
     note_header = tables['notes'][0]
-    reviewed = sum(row[note_header.index('human_review_current')] for row in tables['notes'][1:])
+    reviewed = sum(str(row[note_header.index('human_review_current')]).lower() in ('1', 'true') for row in tables['notes'][1:])
     versions = sorted({row[note_header.index('classification_version')] for row in tables['notes'][1:]
                        if row[note_header.index('classification_version')]})
     manifest = {"created_at": now, "synthetic_demo": demo, "stage": config.stage,
@@ -139,5 +144,17 @@ def export_data(store, config, now, demo=False):
                           "推广初筛只标记文字线索，不证明广告真实性；未发现线索不等于真实分享。",
                           "筛选版仅排除人工确认推广且复核对应当前正文的帖子；全量原始数据保留，完成状态仍需单独筛选。",
                           "CSV保留完整文本并转义公式前缀；XLSX单元格最多32767字符。"]}
+    if config.monthly_sampling is not None:
+        from .monthly import write_reports
+        manifest['monthly_sampling'] = monthly_report
+        manifest['identity_jobs'] = []
+        manifest['identity_backfill'] = {'status': 'legacy_jobs_paused_in_monthly_mode'}
+        manifest['comment_status'] = [dict(note_id=row[note_header.index('note_id')],
+            state=row[note_header.index('state')], stop_reason=row[note_header.index('stop_reason')],
+            interface_exhausted=int(row[note_header.index('state')] == 'complete' and row[note_header.index('stop_reason')] == 'exhausted'))
+            for row in tables['notes'][1:]]
+        manifest['notes'][0] = '本配置全部搜索词合为一组，在实际发现并核验的候选池内按月随机抽样；不是全平台随机样本。'
+        manifest['notes'].append('总表已有帖占用月度名额并复用已有数据，不补采缺失评论；旧任务暂停，候选和历史数据不混入本次研究表。')
+        write_reports(directory, monthly_report, monthly_candidates)
     (directory / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     return directory

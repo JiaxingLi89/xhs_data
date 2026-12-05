@@ -67,6 +67,8 @@ def doctor(config):
               "requests_per_run": None if config.continuous_daily else config.requests_per_run,
               "rolling_requests_limit": config.rolling_requests_limit if config.quota_mode == "rolling" else None,
               "interval_seconds": config.request_interval_seconds,
+              "browser_proxy_mode": config.browser_proxy_mode,
+              "monthly_sampling": config.monthly_sampling,
               "browser_profile": str(config.state_dir / "browser-profile"), "issues": issues}
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return 0 if not issues else 2
@@ -75,6 +77,10 @@ def doctor(config):
 def quota_report(store, config, now):
     report = store.quota_status(now, config)
     report["automatic_batches"] = store.get("automatic_batches")
+    if config.monthly_sampling is not None:
+        from .monthly import summary, check_task
+        check_task(store, config)
+        report['monthly_sampling'] = summary(store)
     release = report["next_release_at"]
     report["next_release_local"] = (datetime.fromtimestamp(release, ZoneInfo(config.timezone)).isoformat()
                                     if release is not None else None)
@@ -89,10 +95,54 @@ def stop_description(reason):
         "daily_note_limit": "当天笔记额度已用完",
         "daily_request_limit": "当天请求额度已用完",
         "no_pending_candidates": "没有可继续处理的候选笔记；当前搜索结果已耗尽",
+        "pilot_review_required": "尚未满足正式采集条件：需完成配置要求的试采数量，并至少人工核对10篇；新数据目录请先设置 stage 为 pilot",
         "pilot_complete_review_required": "试采目标已完成，请导出核对后手动切换正式阶段",
         "target_reached": "总采集目标已完成",
+        "monthly_sampling_complete": "月度抽样任务结束；请查看月度覆盖表中的缺口和评论完整性",
+        "monthly_comments_needs_review": "入选帖评论存在异常，保留原样本与断点，请核对状态后处理",
+        "monthly_link_refresh_needs_review": "月度候选或入选帖链接刷新失败，请核查后处理；没有自动换样本",
         "run_window_finished": "本次运行时间已结束",
+        "waiting_for_login: run login": "正在等待人工登录，请使用 login 继续",
+        "login_wait_timeout": "等待网页完成登录超时，进度已保存。准备好扫码时使用 login 继续",
+        "login_not_confirmed": "网页已显示登录，服务端尚未确认。请检查登录状态后使用 login 继续",
     }.get(reason, reason)
+
+
+def protocol_error_description(diagnostic):
+    kind = diagnostic.get("request_kind")
+    code = diagnostic.get("code")
+    fields = [kind] if kind else []
+    if code == "platform_business_error":
+        summary = "登录校验未通过" if kind == "auth_check" else "小红书返回业务错误"
+    else:
+        summary = "采集协议异常"
+        if code:
+            fields.append(code)
+    if diagnostic.get("http_status") is not None:
+        fields.append(f"HTTP {diagnostic['http_status']}")
+    if diagnostic.get("platform_code") is not None:
+        fields.append(f"小红书业务码 {diagnostic['platform_code']}")
+    if kind == "auth_check" and diagnostic.get("web_login_observed") is True:
+        summary = "网页已显示登录。" + summary
+    return summary + ("（" + "，".join(fields) + "）" if fields else "")
+
+
+def saved_protocol_pause_description(store, config):
+    since = (store.get("pause") or {}).get("since")
+    summary = "沿用上次协议异常暂停"
+    if since is not None:
+        local_time = datetime.fromtimestamp(since, ZoneInfo(config.timezone))
+        summary += f"（{local_time.isoformat(sep=' ', timespec='seconds')}）"
+    diagnostic = store.get("last_protocol_error") or {}
+    at = diagnostic.get("at")
+    # Older collectors wrote the diagnostic just before setting the pause. A
+    # diagnostic retained across a manual resume belongs to an earlier incident.
+    if at is not None and since is not None and at <= since:
+        resumed = store.db.execute("SELECT 1 FROM events WHERE code='manual_resume' AND at>? AND at<=? LIMIT 1",
+                                   (at, since)).fetchone()
+        if not resumed:
+            return summary + "。" + protocol_error_description(diagnostic)
+    return summary + "。此次暂停缺少原始错误诊断"
 
 
 async def collect(config, store, command, scheduled=False):
@@ -103,23 +153,29 @@ async def collect(config, store, command, scheduled=False):
     engine = Engine(config, store, session, clock)
     initial_complete_ids = {row[0] for row in store.db.execute("SELECT note_id FROM notes WHERE state='complete'")}
     reason = "本批正常结束"
+    saved_pause = None
     print("本批开始（配额模式见 quota_mode，today 字段为自然日统计）：" + json.dumps(quota_report(store, config, clock.now()), ensure_ascii=False))
     try:
         if store.get("synthetic_demo"):
             raise SetupError("模拟数据库不能用于实采，请使用独立的 data_dir。")
-        if config.total_research_file is not None:
+        engine.check_monthly_mode()
+        if config.monthly_sampling is not None:
+            engine.prepare_monthly()
+        elif config.total_research_file is not None:
             ids = total_note_ids(config.total_research_file)
             store.load_external_note_ids(ids)
             print("已读取外部总表：%s；跳过其中 %d 个帖子 ID。" % (config.total_research_file, len(ids)))
         if scheduled and config.quota_mode == "rolling":
             raise StopRun("滚动配额模式仅支持手动开启批次；已有定时任务不会执行采集")
-        store.prepare_comment_backfill(clock.now(), config)
+        if config.monthly_sampling is None:
+            store.prepare_comment_backfill(clock.now(), config)
         ready_complete_ids = {row[0] for row in store.db.execute("SELECT note_id FROM notes WHERE state='complete'")}
         reopened = len(initial_complete_ids - ready_complete_ids)
         if reopened:
             print("原已完成的 %d 篇旧帖已转入评论补采；已有正文和评论保留，当前完整完成数会暂时下降。" % reopened)
         initial_complete_ids = ready_complete_ids
-        store.prepare_identity_backfill(clock.now())
+        if config.monthly_sampling is None:
+            store.prepare_identity_backfill(clock.now())
         engine.preflight()
         if scheduled:
             scheduled_slot(clock.now(), config, store)
@@ -131,7 +187,11 @@ async def collect(config, store, command, scheduled=False):
         reason = "pilot_complete_review_required" if config.stage == "pilot" else "target_reached"
     except StopRun as exc:
         reason = str(exc)
-        print("任务已保存：" + stop_description(reason))
+        if reason == "paused:protocol_error":
+            saved_pause = saved_protocol_pause_description(store, config)
+            if gate.run_requests == 0:
+                saved_pause += "。本批在发送受控请求前停止"
+        print("任务已保存：" + (saved_pause or stop_description(reason)))
     except RiskBlocked as exc:
         reason = "访问受限：" + str(exc)
         store.pause(clock.now(), str(exc), clock.now() + exc.cooldown)
@@ -141,10 +201,10 @@ async def collect(config, store, command, scheduled=False):
         store.set("network_until", max(store.get("network_until", 0), clock.now() + config.network_retry_seconds))
         print("网络或浏览器连接中断，已保存进度；不会因此重复触发登录。")
     except ProtocolError as exc:
-        reason = "响应结构异常：" + str(exc)
+        reason = protocol_error_description(exc.diagnostic)
+        store.pause_protocol_error(clock.now(), exc.diagnostic)
+        print("采集已暂停。" + reason)
         print("错误诊断：" + json.dumps(exc.diagnostic, ensure_ascii=False))
-        store.pause(clock.now(), "protocol_error")
-        print("响应结构与预期不符，已暂停；请检查适配器，未将异常响应计为成功样本。")
     except BaseException:
         reason = "运行被中断或发生其他错误"
         raise
@@ -153,9 +213,10 @@ async def collect(config, store, command, scheduled=False):
             await session.close()
         finally:
             final_complete_ids = {row[0] for row in store.db.execute("SELECT note_id FROM notes WHERE state='complete'")}
-            print("本批结束：处理笔记 %d 篇；本批完成 %d 篇（含旧帖补采完成）；受控请求 %d 次；当前完整完成 %d 篇；原因：%s。" % (
-                len(gate.run_notes), len(final_complete_ids - initial_complete_ids), gate.run_requests,
-                len(final_complete_ids), stop_description(reason)))
+            completion_note = "（含旧帖补采完成）" if config.monthly_sampling is None else ""
+            print("本批结束：处理笔记 %d 篇；本批完成 %d 篇%s；受控请求 %d 次；当前完整完成 %d 篇；原因：%s。" % (
+                len(gate.run_notes), len(final_complete_ids - initial_complete_ids), completion_note, gate.run_requests,
+                len(final_complete_ids), saved_pause or stop_description(reason)))
             print("当前配额与异常状态：" + json.dumps(quota_report(store, config, clock.now()), ensure_ascii=False))
             if config.continuous_daily:
                 print("持续运行模式会自动等待每日额度；本次已因上述原因结束。审核、登录或异常处理后需手动运行；额度释放不会解除暂停。")
@@ -170,7 +231,8 @@ async def demo(config):
     directory = config.root / "demo_output" / datetime.now().strftime("%Y%m%d-%H%M%S-%f")
     directory.mkdir(parents=True, mode=0o700)
     config = dataclasses.replace(config, root=directory, keywords=["模拟研究关键词"], stage="pilot",
-                                 data_dir="data", export_dir="exports", continuous_daily=False, auto_restart_batches=False)
+                                 data_dir="data", export_dir="exports", continuous_daily=False, auto_restart_batches=False,
+                                 total_research_path=None, monthly_sampling=None)
     clock = FakeClock()
     with process_lock(config.state_dir):
         store = Store(config.state_dir, migration_locked=True)
@@ -191,7 +253,9 @@ async def demo(config):
 
 
 def promote(path, config, store, reviewed):
-    if store.complete_count() < config.pilot_notes or reviewed < 10:
+    from .monthly import settled_count
+    completed = max(store.complete_count(), settled_count(store)) if config.monthly_sampling is not None else store.complete_count()
+    if completed < config.pilot_notes or reviewed < 10:
         raise SetupError("需要完成50篇试采，并填写实际人工核对篇数（至少10篇）。")
     data = json.loads(path.read_text(encoding="utf-8"))
     data.update(stage="formal", reviewed_notes=reviewed)
@@ -265,7 +329,8 @@ def main(argv=None):
                     print('已更新%d篇人工复核。' % review_import(store, args.path, Clock().now()))
                 elif args.command == "resume":
                     store.resume(Clock().now())
-                    print("暂停已解除；下次run继续。登录等待状态、采集进度和请求历史均保留。")
+                    next_command = "login" if store.get("auth_waiting", False) else "run"
+                    print(f"暂停已解除，使用 {next_command} 从已保存的进度继续。")
                 elif args.command == "promote":
                     promote(args.config.resolve(), config, store, args.reviewed_notes)
                 else:

@@ -142,6 +142,15 @@ class Store(IdentityStoreMixin):
         self.set("pause", {"reason": reason, "until": max(until, previous.get("until", 0)), "since": now})
         self.event(now, reason)
 
+    def pause_protocol_error(self, now, diagnostic, *, request_id=None):
+        with self.transaction():
+            if request_id is not None:
+                self.finish_request(request_id, "protocol_error")
+            if (self.get("pause") or {}).get("reason") == "protocol_error":
+                return
+            self.set("last_protocol_error", {**diagnostic, "at": now})
+            self.pause(now, "protocol_error")
+
     def check_pause(self, now):
         pause = self.get("pause")
         if pause:

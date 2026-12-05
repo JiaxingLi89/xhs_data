@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from xhs_research.adapter import MediaCrawlerAdapter
+from xhs_research.browser_diagnostics import record_network_failure
 from xhs_research.errors import RiskBlocked
 
 
@@ -64,3 +65,11 @@ class BrowserDiagnosticsTests(unittest.TestCase):
         self.assertNotIn("SECRET", self.output.getvalue())
         with self.assertRaises(RiskBlocked):
             self.adapter._check_browser()
+
+    def test_api_timeout_and_unknown_error_exclude_request_details(self):
+        for message in ("APIRequestContext.fetch: Request timed out after 30000ms\nCall log: SECRET",
+                        "APIRequestContext.fetch: request to https://SECRET\n  - Cookie: ENOTFOUND"):
+            record_network_failure(self.directory, "auth_check", RuntimeError(message), 1795150531)
+        content = (self.directory / "browser-diagnostics.jsonl").read_text()
+        self.assertEqual([json.loads(line)["code"] for line in content.splitlines()], ["timeout", "transport_error"])
+        self.assertNotIn("SECRET", content + self.output.getvalue())

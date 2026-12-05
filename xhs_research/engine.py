@@ -1,24 +1,39 @@
-from .errors import ProtocolError, StaleLink, StopRun, Unavailable
+from .errors import ProtocolError, SetupError, StaleLink, StopRun, Unavailable
 from .runtime import local_day
 from .identity import backfill_step
 from .validation import comments_page, note_detail, search_page
 from .total import total_note_ids
 
 
+def console_progress(message):
+    print(message, flush=True)
+
+
 class Engine:
-    def __init__(self, config, store, session, clock, progress=print):
+    def __init__(self, config, store, session, clock, progress=console_progress):
         self.config, self.store, self.session, self.clock = config, store, session, clock
         self.progress = progress
+        self.monthly = None
+
+    def prepare_monthly(self):
+        if self.config.monthly_sampling is not None and self.monthly is None:
+            from .monthly import MonthlyCollector
+            monthly = MonthlyCollector(self)
+            monthly.prepare()
+            self.monthly = monthly
 
     def validate(self, kind, validator, raw, *args):
         try:
             return validator(raw, *args)
         except ProtocolError as exc:
             exc.diagnostic.update(stage="validation", request_kind=kind)
-            self.store.set("last_protocol_error", {"at": self.clock.now(), **exc.diagnostic})
             raise
 
     def preflight(self):
+        self.check_monthly_mode()
+        if self.config.monthly_sampling is not None:
+            self.prepare_monthly()
+            return self.monthly.preflight()
         self.session.gate.preflight()
         if self.store.next_identity_job() is not None:
             return
@@ -64,6 +79,14 @@ class Engine:
         return True
 
     async def run(self, already_ready=False):
+        self.check_monthly_mode()
+        if self.config.monthly_sampling is not None:
+            self.prepare_monthly()
+            try:
+                return await self.monthly.run(already_ready)
+            except ProtocolError as exc:
+                self.store.pause_protocol_error(self.clock.now(), exc.diagnostic)
+                raise
         if self.config.total_research_file is not None:
             self.store.load_external_note_ids(total_note_ids(self.config.total_research_file))
         self.store.prepare_comment_backfill(self.clock.now(), self.config)
@@ -110,7 +133,11 @@ class Engine:
                     self.store.mark_note(note_id, "unavailable", "note_unavailable", self.clock.now())
                 except StaleLink:
                     self.store.mark_note(note_id, "needs_link", "link_expired", self.clock.now())
-        except ProtocolError:
-            self.store.pause(self.clock.now(), "protocol_error")
+        except ProtocolError as exc:
+            self.store.pause_protocol_error(self.clock.now(), exc.diagnostic)
             raise
+
+    def check_monthly_mode(self):
+        if self.config.monthly_sampling is None and self.store.get('monthly_task'):
+            raise SetupError('本数据库已有月度任务，不能直接关闭 monthly_sampling 续采旧队列；请恢复月度配置。')
 

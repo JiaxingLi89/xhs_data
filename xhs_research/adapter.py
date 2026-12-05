@@ -12,12 +12,13 @@ from urllib.parse import quote, urlparse
 from .errors import (AuthExpired, BrowserDisconnected, NetworkFailure, ProtocolError,
                      RiskBlocked, SetupError, StaleLink, Unavailable)
 from .mediacrawler_protocol import auth_request, comments_request, detail_request, search_request
-from .browser_diagnostics import record_restriction
+from .browser_diagnostics import record_network_failure, record_restriction
 from .runtime import local_day
 from .validation import authenticated
 
 
 PINNED_DEPENDENCIES = {"playwright": "1.61.0", "xhshow": "0.2.0"}
+VISIBLE_LOGIN_PROMPT = ".login-container:visible, img.qrcode-img:visible"
 
 
 def live_dependencies():
@@ -48,9 +49,9 @@ def retry_after(value, now):
             return 86400
 
 
-def classify_response(status, headers, body, now):
+def classify_response(status, headers, body, now, *, request_kind=None):
     try:
-        return _classify_response(status, headers, body, now)
+        return _classify_response(status, headers, body, now, request_kind)
     except ProtocolError as exc:
         exc.diagnostic.update(stage="response", http_status=status,
                               body_type=type(body).__name__)
@@ -64,7 +65,7 @@ def classify_response(status, headers, body, now):
         raise
 
 
-def _classify_response(status, headers, body, now):
+def _classify_response(status, headers, body, now, request_kind):
     """Return validated outer data; never put a response body in exceptions or logs."""
     headers = {str(k).lower(): str(v) for k, v in headers.items()}
     if status == 401:
@@ -85,14 +86,18 @@ def _classify_response(status, headers, body, now):
     message = str(body.get("msg", ""))
     if code in {"300011", "300012"} or any(s in message for s in ["访问受限", "安全验证", "请求频繁", "访问频繁"]):
         raise RiskBlocked("platform_security_restriction")
+    if request_kind == "auth_check" and code == "-104" and body.get("success") is False:
+        raise ProtocolError("platform_business_error")
     if any(s in message for s in ["登录过期", "登录已过期", "未登录", "请登录", "登录失效"]):
         raise AuthExpired("session_expired")
     if ("xsec" in message.lower() or "链接" in message) and any(s in message for s in ["失效", "过期", "invalid", "expired"]):
         raise StaleLink("link_expired")
     if code in {"-510000", "-510001"}:
         raise Unavailable("note_unavailable")
-    if body.get("success") is not True or not isinstance(body.get("data"), dict):
+    if body.get("success") is False:
         raise ProtocolError("platform_business_error")
+    if body.get("success") is not True or not isinstance(body.get("data"), dict):
+        raise ProtocolError("unexpected_response_format")
     return body["data"]
 
 
@@ -107,7 +112,6 @@ class MediaCrawlerAdapter:
         self.playwright = self.context = self.page = self.signer = None
         self.external_risk = False
         self.browser_phase = "startup"
-        self.login_cookie_before = None
         self.cookies = {}
 
     async def open(self):
@@ -125,6 +129,8 @@ class MediaCrawlerAdapter:
             options = {"user_data_dir": str(profile), "headless": False, "chromium_sandbox": True}
             if self.config.browser_channel != "chromium":
                 options["channel"] = self.config.browser_channel
+            if self.config.browser_proxy_mode == "direct":
+                options["args"] = ["--no-proxy-server"]
             self.context = await self.playwright.chromium.launch_persistent_context(**options)
             self.context.on("request", self._page_request)
             self.context.on("response", self._page_response)
@@ -167,7 +173,7 @@ class MediaCrawlerAdapter:
         except Exception as exc:
             raise BrowserDisconnected("cookie_context_disconnected") from exc
 
-    async def _request(self, request):
+    async def _request(self, kind, request):
         self._check_browser()
         await self.sync_cookies()
         if not self.cookies.get("web_session") or not self.cookies.get("a1"):
@@ -196,15 +202,18 @@ class MediaCrawlerAdapter:
             response = await self.context.request.fetch(url, method=request.method, headers=headers,
                                                        timeout=30000, max_retries=0, max_redirects=0, **kwargs)
         except Exception as exc:
+            if self.external_risk:
+                self._check_browser()
             if self.page.is_closed() or "TargetClosed" in type(exc).__name__:
                 raise BrowserDisconnected("browser_disconnected") from exc
+            record_network_failure(self.config.state_dir, kind, exc, self.clock.now())
             raise NetworkFailure("request_transport_error") from exc
         try:
             try:
                 body = await response.json()
             except Exception:
                 body = None
-            return classify_response(response.status, response.headers, body, self.clock.now())
+            return classify_response(response.status, response.headers, body, self.clock.now(), request_kind=kind)
         finally:
             await response.dispose()
 
@@ -212,7 +221,7 @@ class MediaCrawlerAdapter:
         previous = self.browser_phase
         self.browser_phase = "auth_check"
         try:
-            data = await self._request(auth_request())
+            data = await self._request("auth_check", auth_request())
             result = authenticated(data)
         finally:
             self.browser_phase = previous
@@ -221,28 +230,38 @@ class MediaCrawlerAdapter:
         return result
 
     async def search(self, keyword, page, search_id, sort):
-        return await self._request(search_request(keyword, page, search_id, sort))
+        return await self._request("search", search_request(keyword, page, search_id, sort))
 
     async def detail(self, note_id, token, source):
-        return await self._request(detail_request(note_id, token, source))
+        return await self._request("detail", detail_request(note_id, token, source))
 
     async def comments(self, note_id, token, cursor):
-        return await self._request(comments_request(note_id, token, cursor))
+        return await self._request("comments", comments_request(note_id, token, cursor))
 
     async def show_login(self):
         self.browser_phase = "login_page"
-        self._check_browser()
-        await self.sync_cookies()
-        self.login_cookie_before = self.cookies.get("web_session")
+        step = "打开小红书页面"
         try:
+            self._check_browser()
             await self.page.goto("https://www.xiaohongshu.com/explore", wait_until="domcontentloaded", timeout=30000)
+            self._check_browser()
             # Interact only with the platform's normal login UI. Never request SMS automatically.
-            if not await self.page.locator(".login-container, img.qrcode-img").count():
-                button = self.page.get_by_text("登录", exact=True)
+            step = "查找登录入口"
+            if not await self.page.locator(VISIBLE_LOGIN_PROMPT).count():
+                button = self.page.get_by_text("登录", exact=True).filter(visible=True)
                 if await button.count():
+                    step = "点击登录按钮"
                     await button.first.click(timeout=5000)
+            step = "将登录窗口置前"
             await self.page.bring_to_front()
+        except RiskBlocked:
+            raise
         except Exception as exc:
+            if self.external_risk:
+                self._check_browser()
+            record_network_failure(self.config.state_dir, "login_page", exc, self.clock.now(), step=step)
+            if isinstance(exc, BrowserDisconnected):
+                raise
             raise NetworkFailure("login_page_unavailable") from exc
 
     async def login_candidate(self):
@@ -251,10 +270,15 @@ class MediaCrawlerAdapter:
             text = await self.page.locator("body").inner_text(timeout=3000)
             if any(term in text for term in ["请通过验证", "访问受限", "安全验证"]):
                 raise RiskBlocked("manual_verification_required")
-            await self.sync_cookies()
-            changed = self.cookies.get("web_session") and self.cookies.get("web_session") != self.login_cookie_before
-            profile = await self.page.locator("a[href*='/user/profile/']").filter(has_text="我").count()
-            return bool(changed or profile)
+            if await self.page.locator(VISIBLE_LOGIN_PROMPT).count():
+                return False
+            me = self.page.get_by_role("link", name="我", exact=True).filter(visible=True)
+            has_profile = await me.evaluate_all(r"""links => links.some(link => {
+                const profile = /^\/user\/profile\/([\w-]+)\/?$/.exec(link.pathname);
+                return link.origin === location.origin && ["www.xiaohongshu.com", "xiaohongshu.com"].includes(link.hostname)
+                    && profile && !["undefined", "null"].includes(profile[1]);
+            })""")
+            return has_profile and await self.has_auth_credentials()
         except (RiskBlocked, BrowserDisconnected):
             raise
         except Exception as exc:

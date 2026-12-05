@@ -1,13 +1,19 @@
 {
   "keywords": [
-    "母乳喂养","纯奶粉喂养","奶粉喂养","母乳转奶粉"
+    "母乳 医生","母乳 医院","母乳门诊","爱婴医院"
   ],
   "sort": "general",
+  "monthly_sampling": {
+    "start_month": "2021-11",
+    "end_month": "2025-12",
+    "notes_per_group_month": 10,
+    "max_search_pages_per_keyword": 50
+  },
   "timezone": "Asia/Shanghai",
-  "stage": "formal",
+  "stage": "pilot",
   "target_notes": 1500,
   "pilot_notes": 50,
-  "reviewed_notes": 10,
+  "reviewed_notes": 0,
   "daily_notes_pilot": null,
   "daily_notes_formal": null,
   "daily_requests_pilot": 700,
@@ -24,8 +30,9 @@
   "login_wait_seconds": 600,
   "run_timeout_seconds": 14400,
   "browser_channel": "chrome",
-  "data_dir": "data",
-  "export_dir": "exports",
+  "browser_proxy_mode": "direct",
+  "data_dir": "data_medical",
+  "export_dir": "exports_medical",
   "quota_mode": "daily",
   "continuous_daily": false,
   "requests_per_run": 90,

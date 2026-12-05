@@ -1,0 +1,35 @@
+{
+  "sort": "general",
+  "monthly_sampling": {
+    "start_month": "2021-11",
+    "end_month": "2025-12",
+    "notes_per_group_month": 10,
+    "max_search_pages_per_keyword": 50
+  },
+  "timezone": "Asia/Shanghai",
+  "stage": "formal",
+  "target_notes": 1500,
+  "daily_notes_formal": null,
+  "daily_requests_formal": 700,
+  "notes_per_run": 15,
+  "request_interval_seconds": [
+    120,
+    300
+  ],
+  "comments_per_note": null,
+  "max_comment_pages": null,
+  "candidate_low_watermark": 20,
+  "network_retry_seconds": 900,
+  "login_wait_seconds": 600,
+  "run_timeout_seconds": 14400,
+  "browser_proxy_mode": "direct",
+  "quota_mode": "daily",
+  "continuous_daily": false,
+  "requests_per_run": 90,
+  "rolling_requests_limit": 3000,
+  "auto_restart_batches": true,
+  "batch_rest_seconds": [
+    9000,
+    10800
+  ]
+}

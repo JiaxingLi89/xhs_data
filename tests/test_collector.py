@@ -215,6 +215,36 @@ class CollectorTests(unittest.IsolatedAsyncioTestCase):
         await self.session.ensure_ready()
         self.assertEqual(self.adapter.login_windows, 0)
 
+    async def test_manual_login_with_unconfirmed_cookies_times_out_without_auth_check(self):
+        self.store.set("auth_waiting", True)
+        self.adapter.login_succeeds = False
+        start = self.clock.now()
+        with self.assertRaisesRegex(StopRun, "login_wait_timeout"):
+            await self.session.ensure_ready(manual=True)
+        self.assertEqual(self.clock.now() - start, self.config.login_wait_seconds)
+        self.assertEqual([call[1] for call in self.adapter.calls], ["login_page"])
+        self.assertEqual(self.gate.run_requests, 1)
+        self.assertTrue(self.store.get("auth_waiting"))
+        self.assertIsNone(self.store.get("pause"))
+
+    async def test_login_prompt_reappears_during_interval_without_spending_auth_quota(self):
+        self.store.set("auth_waiting", True)
+        start = self.clock.now()
+
+        async def page_looks_logged_in():
+            elapsed = self.clock.now() - start
+            return elapsed < 30 or elapsed >= 303
+
+        self.adapter.login_candidate = page_looks_logged_in
+        messages = []
+        self.session.notify = messages.append
+        await self.session.ensure_ready(manual=True)
+        self.assertEqual([(at - start, kind) for at, kind, _, _ in self.adapter.calls],
+                         [(0, "login_page"), (303, "auth_check")])
+        self.assertEqual(self.gate.run_requests, 2)
+        self.assertTrue(any("继续等待手机确认" in message for message in messages))
+        self.assertFalse(self.store.get("auth_waiting"))
+
     async def test_mid_comment_login_recovery_reuses_same_cursor(self):
         self.adapter.failures["comments"] = [None, AuthExpired("expired"), None]
         await self.run_until_stop()

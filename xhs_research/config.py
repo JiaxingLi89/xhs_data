@@ -41,6 +41,8 @@ class Config:
     export_dir: str = "exports"
     total_research_path: str | None = None
     root: Path = field(default_factory=Path.cwd, repr=False)
+    browser_proxy_mode: str = "direct"
+    monthly_sampling: dict | None = None
 
     @classmethod
     def load(cls, path):
@@ -57,6 +59,9 @@ class Config:
             raise SetupError("配置文件无效，请检查 config.json 的字段和值。") from exc
 
     def validate(self):
+        if self.monthly_sampling is not None:
+            from .monthly import validate_policy
+            validate_policy(self.monthly_sampling)
         if type(self.auto_restart_batches) is not bool or (self.auto_restart_batches and (self.continuous_daily or self.quota_mode != "daily")):
             raise ValueError("auto_restart_batches requires non-continuous daily mode")
         bounds = self.batch_rest_seconds
@@ -95,6 +100,8 @@ class Config:
             raise ValueError("minimum delay")
         if self.browser_channel not in {"chrome", "chromium", "msedge"}:
             raise ValueError("browser_channel")
+        if self.browser_proxy_mode not in ("direct", "system"):
+            raise ValueError("browser_proxy_mode")
         for name in ["data_dir", "export_dir"]:
             value = getattr(self, name)
             if not isinstance(value, str) or not value or Path(value).is_absolute() or ".." in Path(value).parts:
@@ -133,5 +140,7 @@ class Config:
     @property
     def sampling_version(self):
         data = json.dumps([self.keywords, self.sort, self.comments_per_note, self.max_comment_pages], ensure_ascii=False)
+        if self.monthly_sampling is not None:
+            data += json.dumps(self.monthly_sampling, sort_keys=True)
         return hashlib.sha256(data.encode()).hexdigest()[:16]
 
