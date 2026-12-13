@@ -387,14 +387,18 @@ class PureTests(unittest.TestCase):
         cases = [(401, {}, None, AuthExpired), (403, {}, None, RiskBlocked), (461, {}, None, RiskBlocked),
                  (471, {}, None, RiskBlocked), (429, {"Retry-After": "120"}, None, RiskBlocked),
                  (503, {}, None, NetworkFailure), (200, {}, {"code": 300011}, RiskBlocked),
-                 (200, {}, {"code": 300012}, RiskBlocked), (200, {}, {"code": -510000}, Unavailable),
+                 (200, {}, {"code": 300012}, RiskBlocked),
+                 (200, {}, {"success": False, "msg": "账号异常，非真人操作习惯"}, RiskBlocked),
+                 (200, {}, {"code": -510000}, Unavailable),
                  (200, {}, {"success": True, "data": None}, ProtocolError),
                  (200, {}, {"success": False, "msg": "登录已过期"}, AuthExpired),
                  (200, {}, "<html>verify</html>", ProtocolError)]
         for status, headers, body, expected in cases:
             with self.subTest(status=status, body=body):
-                with self.assertRaises(expected):
+                with self.assertRaises(expected) as caught:
                     classify_response(status, headers, body, 0)
+                if expected is RiskBlocked and status != 429:
+                    self.assertEqual(caught.exception.cooldown, 0)
 
     def test_retry_after_seconds_date_and_fallback(self):
         self.assertEqual(retry_after("120", 0), 120)
@@ -410,9 +414,16 @@ class PureTests(unittest.TestCase):
         with self.assertRaises(ProtocolError):
             note_detail({"items": [{"id": "wrong", "note_card": {"title": "a"}}]}, "expected")
 
+    def test_empty_note_text_is_unavailable_not_protocol_error(self):
+        with self.assertRaisesRegex(Unavailable, "empty_note_text"):
+            note_detail({"items": [{"id": "n1", "note_card": {"note_id": "n1", "title": "", "desc": "", "type": "video"}}]}, "n1")
+        with self.assertRaises(ProtocolError):
+            note_detail({"items": [{"id": "n1", "note_card": {"note_id": "n1", "title": 123, "desc": ""}}]}, "n1")
+
     def test_invalid_configuration_does_not_silently_reduce_delays(self):
         for field, value in [("request_interval_seconds", [1, 2]), ("network_retry_seconds", 1),
-                             ("keywords", []), ("data_dir", "../elsewhere")]:
+                             ("keywords", []), ("data_dir", "../elsewhere"),
+                             ("active_hours", [22, 9]), ("active_hours", [0, 25]), ("active_hours", [True, 10])]:
             with self.subTest(field=field), tempfile.TemporaryDirectory() as temp:
                 path = Path(temp) / "config.json"
                 path.write_text(json.dumps({field: value}))

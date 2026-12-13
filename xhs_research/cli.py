@@ -6,19 +6,22 @@ import dataclasses
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 import sys
 from datetime import datetime
 from pathlib import Path
-from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .adapter import MediaCrawlerAdapter, live_dependencies
+from .browser_selection import browser_menu
 from .config import Config
 from .control import RequestGate, SessionManager
 from .engine import Engine
 from .errors import CollectorError, NetworkFailure, ProtocolError, RiskBlocked, SetupError, StopRun
 from .export import export_data
-from .runtime import Clock, local_day, process_lock
+from .platform_env import environment_issues
+from .runtime import Clock, keep_awake, local_day, process_lock, set_private_umask
 from .schedule import create_schedule, scheduled_slot
 from .store import Store
 from .total import total_note_ids
@@ -35,6 +38,13 @@ def notify(message):
             subprocess.run(["osascript", "-e", script, message], capture_output=True, timeout=5)
         except (OSError, subprocess.TimeoutExpired):
             pass
+    elif sys.platform.startswith("linux") and (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
+        notifier = shutil.which("notify-send")
+        if notifier:
+            try:
+                subprocess.run([notifier, "小红书研究采集", message], capture_output=True, timeout=5)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
 
 
 def verify_snapshot(root):
@@ -54,10 +64,15 @@ def verify_snapshot(root):
 
 
 def doctor(config):
-    issues = live_dependencies() + verify_snapshot(Path(__file__).resolve().parents[1])
-    if config.browser_channel == "chrome" and sys.platform == "darwin" and not Path("/Applications/Google Chrome.app").exists():
-        issues.append("未在 /Applications 找到 Google Chrome。")
-    result = {"core_ready": True, "live_ready": not issues, "python": sys.version.split()[0],
+    issues = environment_issues(config.browser_channel, config.timezone) + live_dependencies() + verify_snapshot(Path(__file__).resolve().parents[1])
+    if config.total_research_file is not None:
+        from .total import read_research
+        try:
+            read_research(config.total_research_file)
+        except SetupError as exc:
+            issues.append(str(exc))
+    result = {"core_ready": True, "live_ready": not issues, "platform": sys.platform,
+              "python": sys.version.split()[0],
               "stage": config.stage, "keywords": config.keywords, "target_notes": config.target_notes,
               "quota_mode": config.quota_mode,
               "continuous_daily": config.continuous_daily,
@@ -67,9 +82,13 @@ def doctor(config):
               "requests_per_run": None if config.continuous_daily else config.requests_per_run,
               "rolling_requests_limit": config.rolling_requests_limit if config.quota_mode == "rolling" else None,
               "interval_seconds": config.request_interval_seconds,
+              "comment_pages_per_note": config.comment_pages_per_note,
+              "session_pacing": config.session_pacing,
+              "active_hours": config.active_hours,
+              "browser_channel": config.browser_channel,
               "browser_proxy_mode": config.browser_proxy_mode,
               "monthly_sampling": config.monthly_sampling,
-              "browser_profile": str(config.state_dir / "browser-profile"), "issues": issues}
+              "browser_profile": str(config.browser_profile), "issues": issues}
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return 0 if not issues else 2
 
@@ -102,6 +121,8 @@ def stop_description(reason):
         "monthly_comments_needs_review": "入选帖评论存在异常，保留原样本与断点，请核对状态后处理",
         "monthly_link_refresh_needs_review": "月度候选或入选帖链接刷新失败，请核查后处理；没有自动换样本",
         "run_window_finished": "本次运行时间已结束",
+        "outside_active_hours": "当前处于夜间休眠时段（active_hours 之外），待次日活跃窗口自动继续",
+        "another_process_is_running": "已有采集进程正在运行，请先结束原窗口中的任务",
         "waiting_for_login: run login": "正在等待人工登录，请使用 login 继续",
         "login_wait_timeout": "等待网页完成登录超时，进度已保存。准备好扫码时使用 login 继续",
         "login_not_confirmed": "网页已显示登录，服务端尚未确认。请检查登录状态后使用 login 继续",
@@ -154,6 +175,7 @@ async def collect(config, store, command, scheduled=False):
     initial_complete_ids = {row[0] for row in store.db.execute("SELECT note_id FROM notes WHERE state='complete'")}
     reason = "本批正常结束"
     saved_pause = None
+    store.start_run(clock.now(), command)
     print("本批开始（配额模式见 quota_mode，today 字段为自然日统计）：" + json.dumps(quota_report(store, config, clock.now()), ensure_ascii=False))
     try:
         if store.get("synthetic_demo"):
@@ -205,18 +227,29 @@ async def collect(config, store, command, scheduled=False):
         store.pause_protocol_error(clock.now(), exc.diagnostic)
         print("采集已暂停。" + reason)
         print("错误诊断：" + json.dumps(exc.diagnostic, ensure_ascii=False))
-    except BaseException:
-        reason = "运行被中断或发生其他错误"
+    except (KeyboardInterrupt, asyncio.CancelledError):
+        reason = "user_interrupted"
+        raise
+    except BaseException as exc:
+        reason = "unexpected_error:" + type(exc).__name__
         raise
     finally:
+        store.finish_run(clock.now(), reason)
         try:
             await session.close()
         finally:
             final_complete_ids = {row[0] for row in store.db.execute("SELECT note_id FROM notes WHERE state='complete'")}
-            completion_note = "（含旧帖补采完成）" if config.monthly_sampling is None else ""
-            print("本批结束：处理笔记 %d 篇；本批完成 %d 篇%s；受控请求 %d 次；当前完整完成 %d 篇；原因：%s。" % (
-                len(gate.run_notes), len(final_complete_ids - initial_complete_ids), completion_note, gate.run_requests,
-                len(final_complete_ids), saved_pause or stop_description(reason)))
+            if config.monthly_sampling is not None:
+                from .monthly import progress_description, settled_count
+                monthly_text = progress_description(store) or ""
+                print("本批结束：受控请求 %d 次；本批完成新帖 %d 篇；本组已完成样本 %d 篇；%s原因：%s。" % (
+                    gate.run_requests, len(final_complete_ids - initial_complete_ids),
+                    settled_count(store), (monthly_text + " ") if monthly_text else "",
+                    saved_pause or stop_description(reason)))
+            else:
+                print("本批结束：处理笔记 %d 篇；本批完成 %d 篇（含旧帖补采完成）；受控请求 %d 次；当前完整完成 %d 篇；原因：%s。" % (
+                    len(gate.run_notes), len(final_complete_ids - initial_complete_ids), gate.run_requests,
+                    len(final_complete_ids), saved_pause or stop_description(reason)))
             print("当前配额与异常状态：" + json.dumps(quota_report(store, config, clock.now()), ensure_ascii=False))
             if config.continuous_daily:
                 print("持续运行模式会自动等待每日额度；本次已因上述原因结束。审核、登录或异常处理后需手动运行；额度释放不会解除暂停。")
@@ -232,7 +265,8 @@ async def demo(config):
     directory.mkdir(parents=True, mode=0o700)
     config = dataclasses.replace(config, root=directory, keywords=["模拟研究关键词"], stage="pilot",
                                  data_dir="data", export_dir="exports", continuous_daily=False, auto_restart_batches=False,
-                                 total_research_path=None, monthly_sampling=None)
+                                 total_research_path=None, monthly_sampling=None, active_hours=None,
+                                 comment_pages_per_note=None, session_pacing=None)
     clock = FakeClock()
     with process_lock(config.state_dir):
         store = Store(config.state_dir, migration_locked=True)
@@ -267,19 +301,20 @@ def promote(path, config, store, reviewed):
 
 
 def main(argv=None):
-    os.umask(0o077)
-    parser = argparse.ArgumentParser(description="小红书低频研究采集：本地会话、全局配额、跨日续采")
+    set_private_umask()
+    parser = argparse.ArgumentParser(description="小红书低频研究采集：跨平台本地会话、全局配额、跨日续采")
     parser.add_argument("--config", type=Path, default=Path("config.json"))
     sub = parser.add_subparsers(dest="command", required=True)
     run = sub.add_parser("run", help="执行一次低频采集")
-    run.add_argument("--scheduled", action="store_true", help="由launchd调用，跳过错过的时段")
+    run.add_argument("--scheduled", action="store_true", help="由定时任务调用，跳过错过的时段")
     for name, help_text in [("login", "手动打开登录流程，成功后自动续采"), ("status", "查看任务与配额"),
                             ("resume", "人工检查后解除暂停，不清除未结束的冷却"),
                             ("export", "导出CSV、Excel和采样说明"), ("doctor", "检查环境，不访问小红书"),
-                            ("demo", "执行隔离的离线模拟，不访问网络")]:
+                            ("demo", "执行隔离的离线模拟，不访问网络"),
+                            ("browser", "选择 Chrome、Edge 或 Chromium，保留采集进度")]:
         sub.add_parser(name, help=help_text)
-    schedule = sub.add_parser("schedule", help="生成本地launchd配置")
-    schedule.add_argument("--install", action="store_true", help="依赖就绪后加载到用户launchd会话")
+    schedule = sub.add_parser("schedule", help="生成本地定时配置（macOS launchd）")
+    schedule.add_argument("--install", action="store_true", help="依赖就绪后加载到用户定时会话")
     sub.add_parser('classify', help='离线初筛商业推广线索')
     sub.add_parser('review-menu', help='商业推广人工复核菜单')
     review_out = sub.add_parser('review-export', help='导出推广复核 CSV')
@@ -291,6 +326,8 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         config = Config.load(args.config)
+        if args.command == "browser":
+            return browser_menu(args.config)
         if args.command == "review-menu":
             return review_menu(args.config)
         if args.command == "doctor":
@@ -302,7 +339,7 @@ def main(argv=None):
             print(create_schedule(args.config, config, args.install))
             return 0
         if args.command in {"run", "login"}:
-            problems = live_dependencies() + verify_snapshot(Path(__file__).resolve().parents[1])
+            problems = environment_issues(config.browser_channel, config.timezone) + live_dependencies() + verify_snapshot(Path(__file__).resolve().parents[1])
             if problems:
                 raise SetupError(" ".join(problems))
         if args.command in {"status", "export"}:
@@ -319,6 +356,10 @@ def main(argv=None):
         if args.command == "run" and not args.scheduled and wake_existing(config.state_dir):
             return 0
         with process_lock(config.state_dir):
+            current = Config.load(args.config)
+            if current.state_dir != config.state_dir:
+                raise SetupError("配置目录已改变，请重新运行。")
+            config = current
             store = Store(config.state_dir, migration_locked=True)
             try:
                 if args.command == 'classify':
@@ -334,16 +375,23 @@ def main(argv=None):
                 elif args.command == "promote":
                     promote(args.config.resolve(), config, store, args.reviewed_notes)
                 else:
-                    if config.auto_restart_batches and not getattr(args, "scheduled", False):
-                        asyncio.run(automatic_collect(config, store, args.command, collect))
-                    else:
-                        asyncio.run(collect(config, store, args.command, getattr(args, "scheduled", False)))
+                    with keep_awake(notify):
+                        if config.auto_restart_batches and not getattr(args, "scheduled", False):
+                            asyncio.run(automatic_collect(config, store, args.command, collect))
+                        else:
+                            asyncio.run(collect(config, store, args.command, getattr(args, "scheduled", False)))
             finally:
                 store.close()
         return 0
     except StopRun as exc:
-        print("任务未启动：" + str(exc))
+        print("任务未启动：" + stop_description(str(exc)))
         return 2 if args.command in {"classify", "review-export", "review-import", "review-menu"} else 0
+    except ZoneInfoNotFoundError:
+        print("缺少时区数据，请运行 python scripts/setup_live.py 安装 tzdata。", file=sys.stderr)
+        return 2
+    except OSError as exc:
+        print("文件操作失败，请检查权限及目录占用：" + str(exc), file=sys.stderr)
+        return 2
     except CollectorError as exc:
         print(str(exc), file=sys.stderr)
         return 2

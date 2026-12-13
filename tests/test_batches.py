@@ -11,7 +11,7 @@ from xhs_research.store import Store
 
 class AutomaticTests(unittest.IsolatedAsyncioTestCase):
     async def test_rest_and_terminal_stop(self):
-        with tempfile.TemporaryDirectory(dir='/tmp') as tmp:
+        with tempfile.TemporaryDirectory() as tmp:
             config = Config(root=Path(tmp), auto_restart_batches=True)
             store = Store(config.state_dir)
             clock = FakeClock()
@@ -24,12 +24,12 @@ class AutomaticTests(unittest.IsolatedAsyncioTestCase):
                     await automatic_collect(config, store, 'run', collect, clock)
                 self.assertEqual(starts[1] - starts[0], 9000)
                 self.assertEqual(store.get('automatic_batches')['state'], 'stopped')
-                self.assertFalse((config.state_dir / 'batch.sock').exists())
+                self.assertFalse((config.state_dir / 'batch-endpoint.json').exists())
             finally:
                 store.close()
 
     async def test_running_wake_does_not_queue(self):
-        with tempfile.TemporaryDirectory(dir='/tmp') as tmp:
+        with tempfile.TemporaryDirectory() as tmp:
             config = Config(root=Path(tmp), auto_restart_batches=True)
             store = Store(config.state_dir)
             async def collect(*args):
@@ -49,7 +49,7 @@ class AutomaticTests(unittest.IsolatedAsyncioTestCase):
     async def test_manual_wake_and_daily_quota(self):
         from xhs_research.runtime import next_midnight
         for exhausted in (False, True):
-            with tempfile.TemporaryDirectory(dir='/tmp') as tmp:
+            with tempfile.TemporaryDirectory() as tmp:
                 config = Config(root=Path(tmp), auto_restart_batches=True)
                 store = Store(config.state_dir)
                 clock = FakeClock()
@@ -76,3 +76,25 @@ class AutomaticTests(unittest.IsolatedAsyncioTestCase):
                         self.assertLess(starts[1] - initial, 9000)
                 finally:
                     store.close()
+
+    async def test_active_hours_sleeps_until_next_morning_window(self):
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Config(root=Path(tmp), auto_restart_batches=True, active_hours=[9, 22])
+            store = Store(config.state_dir)
+            clock = FakeClock()
+            tz = ZoneInfo('Asia/Shanghai')
+            # Start at 23:00 Beijing time (outside [9, 22]).
+            clock.timestamp = datetime(2026, 12, 8, 23, 0, tzinfo=tz).timestamp()
+            starts = []
+            async def collect(*args):
+                starts.append(clock.now())
+                return 'outside_active_hours' if len(starts) == 1 else 'target_reached'
+            try:
+                with patch('xhs_research.batches.random.uniform', return_value=600):
+                    await automatic_collect(config, store, 'run', collect, clock)
+                expected = datetime(2026, 12, 9, 9, 10, tzinfo=tz).timestamp()
+                self.assertEqual(starts[1], expected)
+            finally:
+                store.close()

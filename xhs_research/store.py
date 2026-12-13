@@ -11,7 +11,7 @@ from pathlib import Path
 
 from .errors import ProtocolError, StopRun
 from .mediacrawler_protocol import new_search_id
-from .runtime import local_day, next_midnight, process_lock
+from .runtime import local_day, next_midnight, process_lock, restrict_permissions
 
 
 SCHEMA = """
@@ -51,11 +51,11 @@ class Store(IdentityStoreMixin):
     def __init__(self, directory, migration_locked=False):
         directory = Path(directory)
         directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-        os.chmod(directory, 0o700)
+        restrict_permissions(directory, 0o700)
         self.path = directory / "research.sqlite3"
         self.db = sqlite3.connect(str(self.path), isolation_level=None)
         self.db.row_factory = sqlite3.Row
-        os.chmod(self.path, 0o600)
+        restrict_permissions(self.path, 0o600)
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("PRAGMA foreign_keys=ON")
         self.db.execute("PRAGMA busy_timeout=5000")
@@ -81,7 +81,7 @@ class Store(IdentityStoreMixin):
                                 self.db.backup(backup)
                             finally:
                                 backup.close()
-                            os.chmod(backup_path, 0o600)
+                            restrict_permissions(backup_path, 0o600)
                         with self.transaction():
                             for statement in (SCHEMA + IDENTITY_SCHEMA + PROMOTION_SCHEMA).split(';'):
                                 if statement.strip():
@@ -132,6 +132,33 @@ class Store(IdentityStoreMixin):
 
     def event(self, now, code):
         self.db.execute("INSERT INTO events(at,code) VALUES(?,?)", (now, code))
+
+    def start_run(self, now, command):
+        # Called only under the collection process lock. A prior active record
+        # therefore belongs to a process that exited without finalizing it.
+        previous = self.get("last_run")
+        if previous and previous.get("state") == "running":
+            previous.update(state="interrupted", reason="unclean_exit", detected_at=now)
+            self.set("previous_run", previous)
+            self.event(now, "run_interrupted:unclean_exit")
+        elif previous:
+            self.set("previous_run", previous)
+        self.set("last_run", dict(command=command, started_at=now, last_activity_at=now,
+                                  state="running", reason=None, ended_at=None))
+        self.event(now, "run_started:" + command)
+
+    def touch_run(self, now):
+        run = self.get("last_run")
+        if run and run.get("state") == "running" and now - run["last_activity_at"] >= 30:
+            run["last_activity_at"] = now
+            self.set("last_run", run)
+
+    def finish_run(self, now, reason):
+        run = self.get("last_run")
+        if run:
+            run.update(state="stopped", reason=reason, ended_at=now, last_activity_at=now)
+            self.set("last_run", run)
+            self.event(now, "run_stopped:" + reason)
 
     def pause(self, now, reason, until=0):
         previous = self.get("pause") or {}
@@ -273,7 +300,8 @@ class Store(IdentityStoreMixin):
 
     def prepare_comment_backfill(self, now, config):
         """One-time upgrade, called only by collection under the worker lock."""
-        if config.comments_per_note is not None or config.max_comment_pages is not None:
+        if (config.comments_per_note is not None or config.max_comment_pages is not None
+                or getattr(config, "comment_pages_per_note", None) is not None):
             return
         if self.get("comment_backfill_prepared", False):
             return
@@ -287,7 +315,7 @@ class Store(IdentityStoreMixin):
                 self.db.backup(backup)
             finally:
                 backup.close()
-            os.chmod(backup_path, 0o600)
+            restrict_permissions(backup_path, 0o600)
         with self.transaction():
             self.set('comment_backfill_ids', [r['note_id'] for r in rows])
             self.set('comment_backfill_previously_complete', [r['note_id'] for r in rows if r['state'] == 'complete'])
@@ -351,6 +379,8 @@ class Store(IdentityStoreMixin):
                 state, reason = "complete", "comment_cap" if has_more or truncated_page else "exhausted"
             elif not has_more:
                 state, reason = "complete", "exhausted"
+            elif getattr(config, "comment_pages_per_note", None) is not None and pages >= config.comment_pages_per_note:
+                state, reason = "complete", "comment_cap"
             elif not next_cursor or self.db.execute("SELECT 1 FROM cursors WHERE note_id=? AND cursor=?", (note_id, next_cursor)).fetchone():
                 state, reason = "needs_review", "repeated_cursor"
             elif config.max_comment_pages is not None and pages >= config.max_comment_pages:
@@ -383,6 +413,7 @@ class Store(IdentityStoreMixin):
         counts = {row[0]: row[1] for row in self.db.execute("SELECT state,count(*) FROM notes GROUP BY state")}
         traffic = self.db.execute("SELECT requests FROM page_traffic WHERE day=?", (day,)).fetchone()
         return {"day": day, "notes": counts, "business_requests_today": self.count_requests(day),
+                "last_run": self.get("last_run"), "previous_run": self.get("previous_run"),
                 "notes_touched_today": self.count_daily_notes(day), "page_requests_today": traffic[0] if traffic else 0,
                 "identity_backfill": self.identity_status(),
                 "last_protocol_error": self.get("last_protocol_error"),

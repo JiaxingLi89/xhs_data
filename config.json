@@ -1,14 +1,16 @@
 {
   "keywords": [
-    "母乳 医生","母乳 医院","母乳门诊","爱婴医院"
+    "母乳 医生",
+    "母乳 医院"
   ],
   "sort": "general",
   "monthly_sampling": {
     "start_month": "2021-11",
     "end_month": "2025-12",
     "notes_per_group_month": 10,
-    "max_search_pages_per_keyword": 50
+    "max_search_pages_per_keyword": 12
   },
+  "active_hours": null,
   "timezone": "Asia/Shanghai",
   "stage": "pilot",
   "target_notes": 1500,
@@ -16,8 +18,8 @@
   "reviewed_notes": 0,
   "daily_notes_pilot": null,
   "daily_notes_formal": null,
-  "daily_requests_pilot": 700,
-  "daily_requests_formal": 700,
+  "daily_requests_pilot": 220,
+  "daily_requests_formal": 220,
   "notes_per_run": 15,
   "request_interval_seconds": [
     120,
@@ -25,14 +27,48 @@
   ],
   "comments_per_note": null,
   "max_comment_pages": null,
+  "comment_pages_per_note": 8,
+  "session_pacing": {
+    "session_minutes": [
+      20,
+      40
+    ],
+    "requests_per_session": [
+      25,
+      40
+    ],
+    "break_minutes": [
+      75,
+      180
+    ],
+    "interval_seconds": {
+      "search": [
+        35,
+        90
+      ],
+      "detail": [
+        30,
+        80
+      ],
+      "comments": [
+        18,
+        50
+      ]
+    },
+    "long_pause_probability": 0.12,
+    "long_pause_seconds": [
+      150,
+      420
+    ]
+  },
   "candidate_low_watermark": 20,
   "network_retry_seconds": 900,
   "login_wait_seconds": 600,
   "run_timeout_seconds": 14400,
   "browser_channel": "chrome",
   "browser_proxy_mode": "direct",
-  "data_dir": "data_medical",
-  "export_dir": "exports_medical",
+  "data_dir": "data_v2",
+  "export_dir": "exports",
   "quota_mode": "daily",
   "continuous_daily": false,
   "requests_per_run": 90,

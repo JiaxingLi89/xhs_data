@@ -122,6 +122,8 @@ def export_data(store, config, now, demo=False):
     manifest = {"created_at": now, "synthetic_demo": demo, "stage": config.stage,
                 "keywords": config.keywords, "sort": config.sort, "sampling_version": config.sampling_version,
                 "comments_per_note": config.comments_per_note, "max_comment_pages": config.max_comment_pages,
+                "comment_pages_per_note": config.comment_pages_per_note,
+                "session_pacing": config.session_pacing,
                 "comment_status": comment_status,
                 "identity_backfill": identity_status,
                 "schema_version": store.get('schema_version'),

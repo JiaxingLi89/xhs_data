@@ -1,10 +1,13 @@
-# 小红书研究采集：从测试到查看数据
+# 小红书研究采集：跨平台（macOS / Windows / Linux）从测试到查看数据
 
-Mac 默认配置已启用[月度抽样](docs/月度抽样更新说明.md)：全部 `keywords` 合为一组，在 2021-11 至 2025-12 每月随机抽取最多 10 篇，总表已有帖可入选并复用，不重复采集。先建立并核验候选池，再采新入选帖的一级评论。历史任务保留断点但暂不续采；月度模式下以月度报告和入选导出为准，下文旧模式的累计目标、补采及全量导出口径不适用。
+本项目已统一为 **macOS / Windows / Linux 单套代码**，默认启用新版低足迹[月度抽样（v2）](docs/月度抽样更新说明.md)：全部 `keywords` 合为一组，在 `2021-11` 至 `2025-12` 每月随机抽取最多 10 篇（含总表复用）。新版改为**浅页纯搜索（每词最多 12 页 + 连续重复页早停）+ 本地 `note_id` 零请求时间预筛 + 先抽样后拉详情并紧接采评论**，并支持日间活跃时段 `active_hours: [9, 22]`（可设为 `null` 关闭），同时支持旧版 v1 `discovering` 数据库（如 `data_medical`）无损就地升级续跑。
 
-分发给其他 Mac 用户使用 `dist/mac-monthly-update-20261205-r3.zip` 增量包，保留各人的配置、数据和登录会话；无需重发环境。月度模式读取总表后只提示“笔记 N 条”，支持第一版及 r2 月度程序直接升级。新建数据目录应先设置 `stage: "pilot"`、`reviewed_notes: 0`；试采及人工核对后再转正式阶段。具体操作与支持范围见上述说明。
+当前默认启用更贴近真人浏览习惯的**会话式节奏（`session_pacing`）**与**评论抽样页数上限（`comment_pages_per_note: 8`）**：每次会话活跃 20–40 分钟（或 25–40 次请求），会话内单帖连续翻完评论（最多 8 页，约 160 条一级评论，记为 `complete` + `comment_cap`）后再打开下一篇，评论翻页间隔 18–50 秒、正文阅读间隔 30–80 秒、搜索翻页间隔 35–90 秒并附带 12% 概率的 2.5–7 分钟长停顿，会话结束后关闭浏览器休息 75–180 分钟，每日上限收紧为 220 次（将 `session_pacing` 或 `comment_pages_per_note` 设为 `null` 可回退至旧版均匀间隔与不限量评论）。跨平台唤醒统一采用本机回环 Token 通信（`batch-endpoint.json`），进程锁自动适配 POSIX `fcntl` 与 Windows `msvcrt`，并支持 `browser` 命令在 Chrome / Edge / Playwright Chromium 间安全切换。需要分发给 Windows / Linux / macOS 协作者时，运行 `python3 scripts/build_distribution.py` 即可按白名单生成不含任何个人会话与数据的干净 zip 包（自带 `01_install`–`09_review` 的 `.cmd` 与 `.sh` 启动脚本）。
 
-当前 Mac 已启用 `auto_restart_batches: true`，保留每批90次请求、15篇和4小时限制，以及每天700次、请求间隔120–300秒。正常批次结束后关闭会话，随机休息2.5–3小时，再自动从断点继续；跨午夜结束也按此处理。每日额度耗尽时同时等待次日额度恢复。`continuous_daily` 保持关闭，与自动分批互斥。
+三端统一启动方式（以下示例 macOS / Linux 用 `.venv/bin/python`，Windows 替换为 `.venv\Scripts\python.exe`）：
+- 安装依赖：`python scripts/setup_live.py`（国内可加 `--source tuna`，已内置 `tzdata`）
+- 检查环境 / 切换浏览器：`.venv/bin/python -m xhs_research doctor` / `.venv/bin/python -m xhs_research browser`
+- 登录 / 采集 / 状态 / 导出：`.venv/bin/python -m xhs_research login|run|status|export|resume`
 
 启动命令仍为 `.venv/bin/python -m xhs_research run`。休息时再次执行同一命令会唤醒现有程序，跳过批次休息；正在采集时不会重复启动或重置计数。手动唤醒仍遵守每日额度、请求间隔及异常暂停。`login` 成功后也进入自动循环。`status` 中的 `automatic_batches` 显示状态、进程号、上批原因和下次启动时间；强制杀进程后状态可能残留，以进程实际存活为准。
 
@@ -44,12 +47,14 @@ Mac 默认配置已启用[月度抽样](docs/月度抽样更新说明.md)：全�
 
 浏览器会话和数据库含访问凭证，保留在本地；需要反馈问题时提供错误信息即可，不要分享会话目录。
 
-## 2. 打开终端并进入项目
+## 2. 打开终端并进入项目（或使用分发包启动脚本）
 
-在 Mac 上打开“终端”（可用 Spotlight 搜索），粘贴下面这行并按回车。路径中的引号需要保留：
+如果收到的是 `build_distribution.py` 生成的分发包，解压后先阅读其中的 `START_HERE.md`：Windows 可直接按编号双击 `01_install.cmd`、`02_doctor.cmd`、`03_login.cmd`、`04_run.cmd`；Linux / macOS 可在项目目录执行 `./01_install.sh`、`./02_doctor.sh` 等脚本。
+
+使用命令行时，先打开终端（Windows PowerShell / CMD、Linux 终端或 macOS“终端”）并进入解压后的项目目录，例如：
 
 ```bash
-cd "/Users/jiaxing/codex project/母乳喂养/xhs data"
+cd "/你的解压路径/xhs-research"
 ```
 
 以下命令均在这个目录执行。每次输入一条，等待执行完成后再输入下一条。项目移动后，需要相应修改上面的路径。
@@ -230,12 +235,12 @@ Mac 采集浏览器默认直连。需要让登录页面使用系统代理时，�
 
 `browser_page_restricted` 冷却改为 2 小时。旧版现有同类暂停首次打开数据库时迁移为原始开始时间加 2 小时；到期仍需手动 `resume`，必要时 `login` 后再采集。
 
-### 全部一级评论与旧帖补采
+### 评论页数抽样上限、会话式节奏与旧帖补采
 
-`comments_per_note`、`max_comment_pages` 均为 `null` 时启用不限量采集；仍可填写正整数恢复上限。首次按此配置运行，会先备份数据库为 `data/research.pre-all-comments-*.sqlite3`，再将此前因 `comment_cap` 或 `comment_page_limit` 停止的帖子从第一页重新分页，保留已有评论并按ID去重。重启后按断点继续，不重复重置。补采优先于新候选，达到帖子目标后也会执行；其他异常状态不会自动解除。
+- **计划抽样页数上限（`comment_pages_per_note`）**：默认 `8`（每篇最多采集前 8 页一级评论，达到后笔记标为 `complete`、`stop_reason="comment_cap"`，不会触发异常暂停；少于 8 页仍为 `exhausted`）。这与安全兜底参数 `max_comment_pages`（超限标为 `needs_review`）不同。
+- **会话式节奏（`session_pacing`）**：按请求类型区分间隔（右偏 Beta 分布 + 偶发长停顿），单次会话 20–40 分钟或 25–40 次请求后关闭浏览器休息 75–180 分钟，且在月度模式下读完当前帖子的评论页数再打开下一篇帖子，避免多帖交错翻页。设为 `null` 时回退至 `request_interval_seconds` 与 `batch_rest_seconds`。修改 `comment_pages_per_note` 或 `session_pacing` 不会改变月度抽样指纹，已有进度可无缝续跑。
+- **全部一级评论与旧帖补采**：当 `comments_per_note`、`max_comment_pages`、`comment_pages_per_note` 均为 `null` 时启用不限量采集。首次按不限量配置运行（非月度模式），会先备份数据库为 `data/research.pre-all-comments-*.sqlite3`，再将此前因 `comment_cap` 或 `comment_page_limit` 停止的帖子从第一页重新分页，保留已有评论并按 ID 去重。
 
 已计入样本的旧帖不会因补采失败而触发新帖替代；查看 `state` 和 `stop_reason` 判断当前完整性。接口结束仅表示当时可访问的一级评论返回结束，不保证所有历史评论均可见，也不采集二级回复。现有请求额度、间隔与暂停机制继续生效。
 
-旧帖转入补采时，状态从“完成”改为“评论采集中”，已有正文和评论保留，因此“当前完整完成”数量会暂时下降。终端的“本批完成”以转入补采后的状态为基准，包含新帖完成和旧帖补采完成，不再把重新打开的旧帖计为负数。
-
-多个 `keywords` 分别检索、按帖子ID合并去重，来源保存在 `sources`；不是要求同时包含全部词。本次未加入日期筛选或随机抽样。
+多个 `keywords` 分别检索、按帖子 ID 合并去重，来源保存在 `sources`；不是要求同时包含全部词。默认启用 `monthly_sampling` 按月随机抽样，详见[月度抽样更新说明](docs/月度抽样更新说明.md)。

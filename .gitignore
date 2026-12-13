@@ -1,10 +1,37 @@
 .venv/
+venv/
 __pycache__/
 *.py[cod]
+.pytest_cache/
 .DS_Store
+Thumbs.db
+
+# 运行数据与浏览器登录态（避免泄露 Cookie/账号信息）
 data/
+data_v2/
+browser_data/
+browser_profile/
 exports/
 demo_output/
 schedule/
-*.egg-info/
+data_medical
+exports_medical
+inbox/
+output/
+*.sqlite3
+worker.lock
 
+# 打包与日志
+dist/
+build/
+*.egg-info/
+*.log
+
+# 密钥与个人配置
+.env
+.env.*
+!.env.example
+config.local.json
+
+# 大体积表格基线
+totalresearch.xlsx

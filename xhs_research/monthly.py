@@ -2,13 +2,15 @@
 
 Only MonthlyCollector drives these queues. Legacy notes/backfills are untouched.
 No platform date-search parameter is assumed or invented.
+Standard 24-hex ObjectId timestamps are used strictly for zero-request pre-filtering
+and approximate monthly bucketing; every newly selected sample is still strictly
+verified against its true detail published_at before completion.
 """
 from __future__ import annotations
 
 import hashlib
 import json
 import math
-import os
 import re
 import secrets
 import sqlite3
@@ -18,11 +20,17 @@ from zoneinfo import ZoneInfo
 
 from .errors import SetupError, StaleLink, StopRun, Unavailable
 from .mediacrawler_protocol import new_search_id
+from .runtime import restrict_permissions
 from .validation import comments_page, note_detail, search_page
 
 
 DEFAULT_POLICY = dict(start_month="2021-11", end_month="2025-12",
-                      notes_per_group_month=10, max_search_pages_per_keyword=50)
+                      notes_per_group_month=10, max_search_pages_per_keyword=12)
+MIN_OBJECTID_TS = 1356998400   # 2013-01-01 00:00:00 UTC
+MAX_OBJECTID_TS = 2051222400   # 2035-01-01 00:00:00 UTC
+START_BUFFER_DAYS = 60
+DUPLICATE_PAGE_STOP = 2
+
 SCHEMA = """
 CREATE TABLE monthly_candidates (
  note_id TEXT PRIMARY KEY, status TEXT NOT NULL DEFAULT 'pending', reason TEXT NOT NULL DEFAULT '',
@@ -31,7 +39,8 @@ CREATE TABLE monthly_candidates (
  refresh_attempts INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE monthly_search (
  keyword TEXT PRIMARY KEY, page INTEGER NOT NULL DEFAULT 1, search_id TEXT NOT NULL,
- empty_pages INTEGER NOT NULL DEFAULT 0, exhausted INTEGER NOT NULL DEFAULT 0,
+ empty_pages INTEGER NOT NULL DEFAULT 0, stale_pages INTEGER NOT NULL DEFAULT 0,
+ exhausted INTEGER NOT NULL DEFAULT 0,
  last_used INTEGER NOT NULL DEFAULT 0, stop_reason TEXT NOT NULL DEFAULT '');
 CREATE TABLE monthly_sources (
  note_id TEXT, keyword TEXT, page INTEGER, rank INTEGER, search_id TEXT, discovered_at REAL,
@@ -67,6 +76,38 @@ def validate_policy(policy):
             raise ValueError(key)
 
 
+def extract_objectid_timestamp(note_id):
+    """Extract creation Unix seconds from a 24-hex ObjectId, or None for other formats."""
+    if not isinstance(note_id, str) or not re.fullmatch(r'[0-9a-fA-F]{24}', note_id):
+        return None
+    ts = int(note_id[:8], 16)
+    return ts if MIN_OBJECTID_TS <= ts <= MAX_OBJECTID_TS else None
+
+
+def precheck_month(note_id, policy, start_buffer_days=START_BUFFER_DAYS):
+    """Zero-request conservative bucketing from ObjectId creation timestamp.
+
+    Because published_at >= oid_ts empirically holds across platform notes (drafts may
+    publish slightly after ID creation, never before), notes created at/after the next
+    month past end_month cannot be published inside [start_month, end_month].
+    Returns (month, status, reason) or None when note_id is not a standard ObjectId.
+    """
+    ts = extract_objectid_timestamp(note_id)
+    if ts is None:
+        return None
+    tz = ZoneInfo('Asia/Shanghai')
+    oid_month = datetime.fromtimestamp(ts, tz).strftime('%Y-%m')
+    sy, sm = map(int, policy['start_month'].split('-'))
+    ey, em = map(int, policy['end_month'].split('-'))
+    ny, nm = (ey + 1, 1) if em == 12 else (ey, em + 1)
+    start_ts = datetime(sy, sm, 1, tzinfo=tz).timestamp()
+    end_exclusive_ts = datetime(ny, nm, 1, tzinfo=tz).timestamp()
+    if ts >= end_exclusive_ts or ts < start_ts - start_buffer_days * 86400:
+        return oid_month, 'excluded', 'outside_date_range_precheck'
+    approx_month = policy['start_month'] if ts < start_ts else oid_month
+    return approx_month, 'unverified', ''
+
+
 def publication_month(value, policy):
     """Accept only numeric Unix seconds/milliseconds, never a guessed text date."""
     if isinstance(value, bool) or not isinstance(value, (str, int, float)):
@@ -87,16 +128,35 @@ def publication_month(value, policy):
     return month, ''
 
 
-def fingerprint(config):
+def _policy_fingerprint(config, policy):
     return hashlib.sha256(json.dumps(
-        [sorted(config.keywords), config.sort, config.monthly_sampling,
+        [sorted(config.keywords), config.sort, policy,
          config.comments_per_note, config.max_comment_pages], sort_keys=True,
         ensure_ascii=False).encode()).hexdigest()
 
 
+def fingerprint(config):
+    return _policy_fingerprint(config, config.monthly_sampling)
+
+
+def can_migrate_v1(task, config):
+    """Allow lossless v1->v2 upgrade of an active discovering task, including tightening page cap."""
+    if not isinstance(task, dict) or task.get('version') != 1 or task.get('phase') != 'discovering':
+        return False
+    old_policy = task.get('policy')
+    if not isinstance(old_policy, dict) or 'max_search_pages_per_keyword' not in old_policy:
+        return False
+    new_pages = config.monthly_sampling['max_search_pages_per_keyword']
+    old_pages = old_policy['max_search_pages_per_keyword']
+    if new_pages > old_pages:
+        return False
+    compat_policy = {**config.monthly_sampling, 'max_search_pages_per_keyword': old_pages}
+    return _policy_fingerprint(config, compat_policy) == task.get('fingerprint')
+
+
 def check_task(store, config):
     task = store.get('monthly_task')
-    if task and task['fingerprint'] != fingerprint(config):
+    if task and task['fingerprint'] != fingerprint(config) and not can_migrate_v1(task, config):
         raise SetupError('月度任务配置已变化；请恢复原关键词、排序和采样设置。独立研究请使用新的 data_dir。')
     return task
 
@@ -113,25 +173,52 @@ def summary(store):
         selected = [r for r in rows if r['selected']]
         reused = [r for r in selected if r['origin'] == 'total']
         complete = sum(_complete(r) for r in selected)
-        coverage.append(dict(month=month, candidates=sum(r['status'] == 'eligible' for r in rows),
+        coverage.append(dict(month=month, candidates=sum(r['status'] in ('eligible', 'unverified') for r in rows),
                              target=task['policy']['notes_per_group_month'], selected=len(selected),
                              reused=len(reused), new=len(selected)-len(reused), comments_complete=complete,
                              shortage=task['policy']['notes_per_group_month']-len(selected)))
-    return dict(phase=task['phase'], keywords=task['keywords'], policy=task['policy'],
+    return dict(phase=task['phase'], version=task.get('version', 1), keywords=task['keywords'], policy=task['policy'],
                 seed=task['seed'], started_at=task['started_at'],
                 search=[dict(r) for r in store.db.execute(
                     'SELECT keyword,page-1 AS pages,exhausted,stop_reason FROM monthly_search ORDER BY keyword')],
                 candidates=store.db.execute('SELECT count(*) FROM monthly_candidates').fetchone()[0],
                 pending_dates=store.db.execute("SELECT count(*) FROM monthly_candidates WHERE status='pending'").fetchone()[0],
-                selected=sum(r['selected'] for r in coverage), coverage=coverage)
+                unverified_candidates=store.db.execute("SELECT count(*) FROM monthly_candidates WHERE status='unverified'").fetchone()[0],
+                verified_eligible=store.db.execute("SELECT count(*) FROM monthly_candidates WHERE status='eligible'").fetchone()[0],
+                precheck_excluded=store.db.execute("SELECT count(*) FROM monthly_candidates WHERE reason='outside_date_range_precheck'").fetchone()[0],
+                reused_selected=sum(r['reused'] for r in coverage),
+                selected=sum(r['selected'] for r in coverage),
+                settled=settled_count(store),
+                coverage=coverage)
+
+
+def progress_description(store):
+    report = summary(store)
+    if not report:
+        return None
+    phase = report['phase']
+    pages = sum(item['pages'] for item in report['search'])
+    in_range = report['verified_eligible'] + report['unverified_candidates']
+    reused_pool = store.db.execute(
+        "SELECT count(*) FROM monthly_candidates WHERE origin='total' AND status='eligible'").fetchone()[0]
+    if phase in ('searching', 'discovering'):
+        return ('月度阶段：轻量搜索建池；已搜 %d 页，区间内候选 %d 篇（其中总表复用 %d 篇），'
+                '预筛排除超期 %d 篇，待核验 %d 篇。' % (
+                    pages, in_range, reused_pool, report['precheck_excluded'], report['pending_dates']))
+    if phase == 'collecting':
+        new_complete = max(0, report['settled'] - report['reused_selected'])
+        return ('月度阶段：抽样采集中；已入选 %d 篇，本组已完成 %d 篇（总表复用 %d 篇，新采完成 %d 篇）。' % (
+            report['selected'], report['settled'], report['reused_selected'], new_complete))
+    return ('月度阶段：任务已结束；本组入选 %d 篇，已完成 %d 篇（含总表复用 %d 篇）。' % (
+        report['selected'], report['settled'], report['reused_selected']))
 
 
 def _complete(row):
     if row['origin'] == 'total':
         snapshot = json.loads(row['snapshot']) if row['snapshot'] else {}
         note = (snapshot.get('notes') or [{}])[0]
-        return note.get('state') == 'complete' and note.get('stop_reason') == 'exhausted'
-    return row['note_state'] == 'complete' and row['note_reason'] == 'exhausted'
+        return note.get('state') == 'complete' and note.get('stop_reason') in ('exhausted', 'comment_cap')
+    return row['note_state'] == 'complete' and row['note_reason'] in ('exhausted', 'comment_cap')
 
 
 def settled_count(store):
@@ -154,6 +241,45 @@ class MonthlyCollector:
 
     def save_task(self):
         self.store.set('monthly_task', self.task)
+
+    def _backup_database(self, prefix):
+        path = self.store.path.with_name(prefix + uuid4().hex + '.sqlite3')
+        backup = sqlite3.connect(str(path))
+        try:
+            self.db.backup(backup)
+        finally:
+            backup.close()
+        restrict_permissions(path, 0o600)
+        return path
+
+    def _migrate_v1_to_v2(self):
+        self._backup_database('research.pre-monthly-v2-')
+        columns = {row[1] for row in self.db.execute('PRAGMA table_info(monthly_search)')}
+        max_pages = self.policy['max_search_pages_per_keyword']
+        with self.store.transaction():
+            if 'stale_pages' not in columns:
+                self.db.execute('ALTER TABLE monthly_search ADD COLUMN stale_pages INTEGER NOT NULL DEFAULT 0')
+            self.db.execute(
+                "UPDATE monthly_search SET exhausted=1, stop_reason='page_limit' "
+                "WHERE exhausted=0 AND (page - 1) >= ?", (max_pages,))
+            for row in self.db.execute("SELECT note_id FROM monthly_candidates WHERE status='pending'").fetchall():
+                precheck = precheck_month(row['note_id'], self.policy)
+                if precheck is None:
+                    continue
+                approx_month, status, reason = precheck
+                self.db.execute(
+                    'UPDATE monthly_candidates SET status=?,reason=?,month=? WHERE note_id=?',
+                    (status, reason, approx_month, row['note_id']))
+                if status == 'excluded':
+                    self.db.execute(
+                        "UPDATE notes SET state='monthly_excluded',reason=? WHERE note_id=? AND detail IS NULL",
+                        (reason, row['note_id']))
+            self.task['version'] = 2
+            self.task['phase'] = 'searching'
+            self.task['policy'] = dict(self.policy)
+            self.task['fingerprint'] = fingerprint(self.config)
+            self.save_task()
+            self.store.event(self.clock.now(), 'monthly_migrated_v2')
 
     def prepare(self):
         from .total import read_research
@@ -180,16 +306,10 @@ class MonthlyCollector:
         if tables is not None:
             self.engine.progress('笔记 %d 条' % (len(tables['notes']) - 1))
         if not self.task:
-            path = self.store.path.with_name('research.pre-monthly-' + uuid4().hex + '.sqlite3')
-            backup = sqlite3.connect(str(path))
-            try:
-                self.db.backup(backup)
-            finally:
-                backup.close()
-            os.chmod(path, 0o600)
-            self.task = dict(version=1, fingerprint=fingerprint(self.config), policy=self.policy,
+            self._backup_database('research.pre-monthly-')
+            self.task = dict(version=2, fingerprint=fingerprint(self.config), policy=dict(self.policy),
                              keywords=self.config.keywords, sort=self.config.sort,
-                             seed=secrets.token_hex(32), phase='discovering', sequence=0,
+                             seed=secrets.token_hex(32), phase='searching', sequence=0,
                              started_at=self.clock.now())
             with self.store.transaction():
                 for statement in SCHEMA.split(';'):
@@ -205,8 +325,10 @@ class MonthlyCollector:
                     if row['keyword'] in self.config.keywords:
                         self.admit(row['note_id'], row['keyword'], row['page'], row['rank'],
                                    row['search_id'], row['discovered_at'])
+        elif can_migrate_v1(self.task, self.config):
+            self._migrate_v1_to_v2()
         with self.store.transaction():
-            if self.task['phase'] == 'discovering':
+            if self.task['phase'] in ('searching', 'discovering'):
                 for note_id in sorted(self.external_ids):
                     for source in self.external.get(note_id, {}).get('sources', []):
                         if source.get('keyword') in self.config.keywords:
@@ -218,8 +340,8 @@ class MonthlyCollector:
                     continue
                 if row['origin'] == 'new' and row['selected'] and row['note_state'] == 'complete':
                     continue
-                self.reuse(row['note_id'], frozen=self.task['phase'] != 'discovering')
-            if self.task['phase'] != 'discovering':
+                self.reuse(row['note_id'], frozen=self.task['phase'] not in ('searching', 'discovering'))
+            if self.task['phase'] not in ('searching', 'discovering'):
                 self.fill_slots()
 
     def local_snapshot(self, note_id):
@@ -264,22 +386,40 @@ class MonthlyCollector:
 
     def admit(self, note_id, keyword, page, rank, search_id, now, item=None):
         exists = self.db.execute('SELECT 1 FROM monthly_candidates WHERE note_id=?', (note_id,)).fetchone()
+        is_new_candidate = not exists
         if not exists:
             legacy = self.db.execute('SELECT 1 FROM monthly_legacy WHERE note_id=?', (note_id,)).fetchone()
-            self.db.execute('INSERT INTO monthly_candidates(note_id,status,reason) VALUES(?,?,?)',
-                            (note_id, 'excluded' if legacy else 'pending', 'legacy_note' if legacy else ''))
+            if legacy:
+                self.db.execute("INSERT INTO monthly_candidates(note_id,status,reason) VALUES(?,'excluded','legacy_note')",
+                                (note_id,))
+            elif note_id not in self.external_ids:
+                precheck = precheck_month(note_id, self.policy)
+                if precheck is not None:
+                    approx_month, status, reason = precheck
+                    self.db.execute(
+                        'INSERT INTO monthly_candidates(note_id,status,reason,month) VALUES(?,?,?,?)',
+                        (note_id, status, reason, approx_month))
+                else:
+                    self.db.execute("INSERT INTO monthly_candidates(note_id,status,reason) VALUES(?,'pending','')",
+                                    (note_id,))
+            else:
+                self.db.execute("INSERT INTO monthly_candidates(note_id,status,reason) VALUES(?,'pending','')",
+                                (note_id,))
         self.db.execute('INSERT OR IGNORE INTO monthly_sources VALUES(?,?,?,?,?,?)',
                         (note_id, keyword, page, rank, search_id, now))
         if note_id in self.external_ids:
             self.reuse(note_id)
-            return
+            return is_new_candidate
         candidate = self.db.execute('SELECT * FROM monthly_candidates WHERE note_id=?', (note_id,)).fetchone()
         if item and candidate['reason'] != 'legacy_note':
-            self.db.execute("INSERT OR IGNORE INTO notes(note_id,token,source,found_at,state) VALUES(?,?,?,?,'monthly_candidate')",
-                            (note_id, item['token'], item['source'], now))
+            note_state = 'monthly_excluded' if candidate['status'] == 'excluded' else 'monthly_candidate'
+            self.db.execute(
+                'INSERT OR IGNORE INTO notes(note_id,token,source,found_at,state,reason) VALUES(?,?,?,?,?,?)',
+                (note_id, item['token'], item['source'], now, note_state, candidate['reason']))
             self.db.execute('UPDATE notes SET token=?,source=? WHERE note_id=?', (item['token'], item['source'], note_id))
             self.db.execute('INSERT OR IGNORE INTO sources VALUES(?,?,?,?,?,?,?,?)',
                             (note_id, keyword, self.config.sort, page, rank, now, search_id, self.config.sampling_version))
+        return is_new_candidate
 
     def preflight(self):
         if self.task['phase'] == 'complete':
@@ -301,19 +441,28 @@ class MonthlyCollector:
             key='monthly:' + job['keyword'] + ':' + str(job['page']))
         items, more = self.engine.validate('search', search_page, raw)
         empty = 0 if items else job['empty_pages'] + 1
-        reason = ('interface_exhausted' if not more else 'empty_pages' if empty >= 2 else
-                  'page_limit' if job['page'] >= self.policy['max_search_pages_per_keyword'] else '')
+        stale_before = job['stale_pages'] if 'stale_pages' in job.keys() else 0
         with self.store.transaction():
+            new_unique = 0
             for rank, item in enumerate(items, 1):
-                self.admit(item['id'], job['keyword'], job['page'], rank, job['search_id'], self.clock.now(), item)
+                if self.admit(item['id'], job['keyword'], job['page'], rank, job['search_id'], self.clock.now(), item):
+                    new_unique += 1
+            stale = 0 if (not items or new_unique > 0) else stale_before + 1
+            reason = ('interface_exhausted' if not more else
+                      'empty_pages' if empty >= 2 else
+                      'duplicate_pages' if stale >= DUPLICATE_PAGE_STOP else
+                      'page_limit' if job['page'] >= self.policy['max_search_pages_per_keyword'] else '')
             self.task['sequence'] += 1
-            self.db.execute('UPDATE monthly_search SET page=page+1,empty_pages=?,exhausted=?,last_used=?,stop_reason=? WHERE keyword=?',
-                            (empty, bool(reason), self.task['sequence'], reason, job['keyword']))
+            self.db.execute(
+                'UPDATE monthly_search SET page=page+1,empty_pages=?,stale_pages=?,exhausted=?,last_used=?,stop_reason=? WHERE keyword=?',
+                (empty, stale, bool(reason), self.task['sequence'], reason, job['keyword']))
             self.save_task()
-        self.engine.progress('月度候选搜索：%s，第%d页；尚未开始抽样评论采集。' % (job['keyword'], job['page']))
+        self.engine.progress('月度轻量搜索：%s 第%d页（新增去重候选 %d 篇）；%s' % (
+            job['keyword'], job['page'], new_unique, progress_description(self.store)))
         return True
 
     async def verify(self, row):
+        """Verify date for legacy/non-ObjectId pending candidates before freeze."""
         note_id = row['note_id']
         note = self.db.execute('SELECT * FROM notes WHERE note_id=?', (note_id,)).fetchone()
         raw = await self.engine.session.call('detail', lambda: self.engine.session.adapter.detail(
@@ -327,22 +476,69 @@ class MonthlyCollector:
             self.db.execute('UPDATE monthly_candidates SET status=?,reason=?,month=? WHERE note_id=?',
                             ('excluded' if reason else 'eligible', reason, month, note_id))
 
+    async def verify_selected(self, row):
+        """Sample-before-detail verification for a selected unverified candidate.
+
+        On exact month match (~99.55%), promotes to comments immediately so the very next
+        request fetches comments for this same note. On draft month-drift (~0.45%) or
+        out-of-range date, re-buckets/excludes and backfills the original month slot.
+        """
+        note_id = row['note_id']
+        expected_month = row['month']
+        note = self.db.execute('SELECT * FROM notes WHERE note_id=?', (note_id,)).fetchone()
+        raw = await self.engine.session.call('detail', lambda: self.engine.session.adapter.detail(
+            note_id, note['token'], note['source']), note_id)
+        detail = self.engine.validate('detail', note_detail, raw, note_id)
+        month, reason = publication_month(detail.get('published_at'), self.policy)
+        with self.store.transaction():
+            self.store.save_detail(note_id, detail, self.clock.now())
+            if reason:
+                self.db.execute("UPDATE notes SET state='monthly_excluded',reason=? WHERE note_id=?",
+                                (reason, note_id))
+                self.db.execute(
+                    "UPDATE monthly_candidates SET status='excluded',reason=?,month=?,selected=0 WHERE note_id=?",
+                    (reason, month, note_id))
+                self.fill_slots()
+                self.engine.progress('入选帖日期终审超期已排除并顺位递补（%s）；%s' % (
+                    reason, progress_description(self.store)))
+            elif month != expected_month:
+                new_priority = hashlib.sha256((self.task['seed'] + ':' + month + ':' + note_id).encode()).hexdigest()
+                self.db.execute("UPDATE notes SET state='monthly_candidate',reason='' WHERE note_id=?", (note_id,))
+                self.db.execute(
+                    "UPDATE monthly_candidates SET status='eligible',reason='',month=?,selected=0,priority=? WHERE note_id=?",
+                    (month, new_priority, note_id))
+                self.fill_slots()
+                self.engine.progress('入选帖实发月份由 %s 归入 %s，已顺位递补原月；%s' % (
+                    expected_month, month, progress_description(self.store)))
+            else:
+                self.db.execute("UPDATE notes SET state='comments',reason='' WHERE note_id=?", (note_id,))
+                self.db.execute(
+                    "UPDATE monthly_candidates SET status='eligible',reason='',month=? WHERE note_id=?",
+                    (month, note_id))
+                self.engine.progress('已核验入选帖正文（%s），紧接采集一级评论；%s' % (
+                    month, progress_description(self.store)))
+
     def fill_slots(self):
         for month in months(self.policy):
             count = self.db.execute('SELECT count(*) FROM monthly_candidates WHERE month=? AND selected=1', (month,)).fetchone()[0]
             remaining = self.policy['notes_per_group_month'] - count
             if remaining <= 0:
                 continue
-            rows = self.db.execute("SELECT * FROM monthly_candidates WHERE month=? AND status='eligible' AND selected=0 "
-                                   'AND priority IS NOT NULL ORDER BY priority,note_id LIMIT ?', (month, remaining)).fetchall()
+            rows = self.db.execute(
+                "SELECT * FROM monthly_candidates WHERE month=? AND status IN ('eligible','unverified') AND selected=0 "
+                'AND priority IS NOT NULL ORDER BY priority,note_id LIMIT ?', (month, remaining)).fetchall()
             for row in rows:
                 self.db.execute('UPDATE monthly_candidates SET selected=1 WHERE note_id=?', (row['note_id'],))
                 if row['origin'] == 'new':
-                    self.db.execute("UPDATE notes SET state='comments' WHERE note_id=?", (row['note_id'],))
+                    has_detail = self.db.execute('SELECT detail IS NOT NULL FROM notes WHERE note_id=?', (row['note_id'],)).fetchone()
+                    target_state = 'comments' if (has_detail and has_detail[0]) else 'monthly_selected'
+                    self.db.execute('UPDATE notes SET state=? WHERE note_id=?', (target_state, row['note_id']))
 
     def freeze(self):
         with self.store.transaction():
-            for row in self.db.execute("SELECT note_id,month FROM monthly_candidates WHERE status='eligible'").fetchall():
+            for row in self.db.execute(
+                "SELECT note_id,month FROM monthly_candidates WHERE status IN ('eligible','unverified') AND month IS NOT NULL"
+            ).fetchall():
                 priority = hashlib.sha256((self.task['seed'] + ':' + row['month'] + ':' + row['note_id']).encode()).hexdigest()
                 self.db.execute('UPDATE monthly_candidates SET priority=? WHERE note_id=?', (priority, row['note_id']))
             self.task['phase'] = 'collecting'
@@ -377,11 +573,21 @@ class MonthlyCollector:
 
     def next_sample(self):
         rows = self.db.execute(
-            "SELECT c.*,n.state AS note_state,n.reason AS note_reason FROM monthly_candidates c JOIN notes n USING(note_id) "
+            "SELECT c.*,n.state AS note_state,n.reason AS note_reason,n.detail IS NOT NULL AS has_detail,"
+            "n.pages AS note_pages "
+            "FROM monthly_candidates c JOIN notes n USING(note_id) "
             "WHERE c.selected=1 AND c.origin='new' AND n.state!='complete'").fetchall()
         if not rows:
             return None
+        if self.config.session_pacing is not None:
+            # Session mode reads one note to the end (or to the page cap) before opening the next,
+            # instead of interleaving comment pages of different notes.
+            active = [r for r in rows if r['has_detail'] and r['note_state'] == 'comments' and r['note_pages']]
+            if active:
+                return max(active, key=lambda r: (r['last_used'] or 0, r['priority'] or ''))
         # Rotate months, retaining one comment cursor per selected note.
+        # Because verify_selected() does not bump month_last_used, a newly verified note
+        # naturally stays at the front of the queue to immediately fetch its comments.
         order = {m: i for i, m in enumerate(self.task['month_order'])}
         last = self.task.get('month_last_used', {})
         return min(rows, key=lambda r: (last.get(r['month'], 0), order[r['month']], r['last_used'], r['priority']))
@@ -394,11 +600,11 @@ class MonthlyCollector:
             self.preflight()
             if self.task['phase'] == 'complete':
                 raise StopRun('monthly_sampling_complete')
-            if self.task['phase'] == 'discovering':
+            if self.task['phase'] in ('searching', 'discovering'):
+                if await self.search():
+                    continue
                 row = self.db.execute("SELECT * FROM monthly_candidates WHERE status='pending' ORDER BY rowid LIMIT 1").fetchone()
                 if row is None:
-                    if await self.search():
-                        continue
                     self.freeze()
                     continue
             else:
@@ -414,8 +620,10 @@ class MonthlyCollector:
                 await self.refresh(row)
                 continue
             try:
-                if self.task['phase'] == 'discovering':
+                if self.task['phase'] in ('searching', 'discovering'):
                     await self.verify(row)
+                elif not row['has_detail']:
+                    await self.verify_selected(row)
                 else:
                     note = self.db.execute('SELECT * FROM notes WHERE note_id=?', (note_id,)).fetchone()
                     raw = await self.engine.session.call('comments', lambda: self.engine.session.adapter.comments(
@@ -427,13 +635,18 @@ class MonthlyCollector:
                     with self.store.transaction():
                         self.db.execute('UPDATE monthly_candidates SET last_used=? WHERE note_id=?', (self.task['sequence'], note_id))
                         self.save_task()
-                    self.engine.progress('已保存入选帖一级评论；本组已处理样本：%d。' % settled_count(self.store))
-            except Unavailable:
+                    self.engine.progress('已保存入选帖一级评论；%s' % progress_description(self.store))
+            except Unavailable as exc:
+                reason = 'empty_note_text' if str(exc) == 'empty_note_text' else 'note_unavailable'
                 with self.store.transaction():
-                    self.store.mark_note(note_id, 'unavailable', 'note_unavailable', self.clock.now())
-                    self.db.execute("UPDATE monthly_candidates SET status='excluded',reason='note_unavailable',selected=0 WHERE note_id=?", (note_id,))
-                    if self.task['phase'] != 'discovering':
+                    self.store.mark_note(note_id, 'unavailable', reason, self.clock.now())
+                    self.db.execute(
+                        "UPDATE monthly_candidates SET status='excluded',reason=?,selected=0 WHERE note_id=?",
+                        (reason, note_id))
+                    if self.task['phase'] not in ('searching', 'discovering'):
                         self.fill_slots()
+                self.engine.progress('候选帖已排除（%s），同月顺位递补；%s' % (
+                    reason, progress_description(self.store)))
             except StaleLink:
                 self.db.execute("UPDATE monthly_candidates SET reason='link_expired' WHERE note_id=?", (note_id,))
 

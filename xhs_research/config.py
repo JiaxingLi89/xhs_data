@@ -9,6 +9,37 @@ from zoneinfo import ZoneInfo
 from .errors import SetupError
 
 
+PACING_KINDS = ("search", "detail", "comments")
+
+
+def _range(value, low, name, *, integer=False):
+    if (not isinstance(value, list) or len(value) != 2
+            or any(type(v) not in ((int,) if integer else (int, float)) for v in value)
+            or not low <= value[0] <= value[1]):
+        raise ValueError("session_pacing." + name)
+
+
+def validate_session_pacing(pacing):
+    allowed = {"session_minutes", "requests_per_session", "break_minutes", "interval_seconds",
+               "long_pause_probability", "long_pause_seconds"}
+    if not isinstance(pacing, dict) or set(pacing) - allowed:
+        raise ValueError("session_pacing keys")
+    _range(pacing.get("session_minutes"), 5, "session_minutes")
+    _range(pacing.get("requests_per_session"), 1, "requests_per_session", integer=True)
+    _range(pacing.get("break_minutes"), 30, "break_minutes")
+    intervals = pacing.get("interval_seconds")
+    if not isinstance(intervals, dict) or set(intervals) != set(PACING_KINDS):
+        raise ValueError("session_pacing.interval_seconds")
+    for kind in PACING_KINDS:
+        # Hard floor: never closer than 10 seconds, whatever the configuration says.
+        _range(intervals[kind], 10, "interval_seconds." + kind)
+    probability = pacing.get("long_pause_probability", 0)
+    if type(probability) not in (int, float) or not 0 <= probability <= 1:
+        raise ValueError("session_pacing.long_pause_probability")
+    if probability:
+        _range(pacing.get("long_pause_seconds"), 10, "long_pause_seconds")
+
+
 @dataclass
 class Config:
     keywords: list = field(default_factory=lambda: ["母乳喂养"])
@@ -43,6 +74,12 @@ class Config:
     root: Path = field(default_factory=Path.cwd, repr=False)
     browser_proxy_mode: str = "direct"
     monthly_sampling: dict | None = None
+    active_hours: list | None = None
+    # Sampling cap: after N comment pages a note is complete with stop_reason comment_cap.
+    # Unlike max_comment_pages (a safety limit -> needs_review), this is a planned truncation.
+    comment_pages_per_note: int | None = None
+    # Session-style rhythm; None keeps the uniform request_interval_seconds behaviour.
+    session_pacing: dict | None = None
 
     @classmethod
     def load(cls, path):
@@ -98,6 +135,18 @@ class Config:
             raise ValueError("interval")
         if not 120 <= bounds[0] <= bounds[1] or self.network_retry_seconds < 900:
             raise ValueError("minimum delay")
+        if self.active_hours is not None:
+            hours = self.active_hours
+            if (not isinstance(hours, list) or len(hours) != 2
+                    or any(type(v) is not int for v in hours)
+                    or not 0 <= hours[0] < hours[1] <= 24):
+                raise ValueError("active_hours")
+        if self.comment_pages_per_note is not None and (type(self.comment_pages_per_note) is not int or self.comment_pages_per_note < 1):
+            raise ValueError("comment_pages_per_note")
+        if self.session_pacing is not None:
+            if self.continuous_daily:
+                raise ValueError("session_pacing cannot be combined with continuous_daily")
+            validate_session_pacing(self.session_pacing)
         if self.browser_channel not in {"chrome", "chromium", "msedge"}:
             raise ValueError("browser_channel")
         if self.browser_proxy_mode not in ("direct", "system"):
@@ -116,6 +165,12 @@ class Config:
     @property
     def state_dir(self):
         return (self.root / self.data_dir).resolve()
+
+    @property
+    def browser_profile(self):
+        name = {"chrome": "browser-profile", "msedge": "browser-profile-msedge",
+                "chromium": "browser-profile-chromium"}[self.browser_channel]
+        return self.state_dir / name
 
     @property
     def output_dir(self):

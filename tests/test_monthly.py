@@ -16,13 +16,19 @@ from xhs_research.demo import DemoAdapter, FakeClock
 from xhs_research.engine import Engine
 from xhs_research.errors import SetupError, StopRun, Unavailable, NetworkFailure, StaleLink, ProtocolError, RiskBlocked
 from xhs_research.export import NOTE_COLUMNS, COMMENT_COLUMNS, SOURCE_COLUMNS, write_xlsx, export_data
-from xhs_research.monthly import DEFAULT_POLICY, publication_month, summary, settled_count
+from xhs_research.monthly import (DEFAULT_POLICY, extract_objectid_timestamp, precheck_month,
+                                  progress_description, publication_month, settled_count, summary)
 from xhs_research.store import Store
 from xhs_research.total import read_research
 
 
 def timestamp(text):
     return datetime.fromisoformat(text).replace(tzinfo=ZoneInfo('Asia/Shanghai')).timestamp()
+
+
+def oid(iso_text, seq):
+    ts = int(timestamp(iso_text))
+    return f'{ts:08x}00000000{seq:08x}'
 
 
 class MonthlyAdapter(DemoAdapter):
@@ -450,6 +456,142 @@ class MonthlyTests(unittest.IsolatedAsyncioTestCase):
                     dict(DEFAULT_POLICY, end_month='2020-12'), {}]:
             with self.assertRaises(ValueError):
                 dataclasses.replace(self.config, monthly_sampling=bad).validate()
+
+    async def test_objectid_precheck_and_sample_before_detail_skips_out_of_range_and_unselected(self):
+        late_ids = [oid('2026-04-10T10:00:00', i) for i in range(15)]
+        early_ids = [oid('2021-05-01T10:00:00', i) for i in range(5)]
+        in_range = [oid('2025-08-15T10:00:00', i) for i in range(15)]
+        self.adapter.hits = {self.config.keywords[0]: late_ids + early_ids + in_range}
+        self.adapter.dates = {i: timestamp('2025-08-15T10:00:00') for i in in_range}
+        self.assertEqual(await self.finish(), 'monthly_sampling_complete')
+        detail_ids = [c[2] for c in self.adapter.calls if c[1] == 'detail']
+        # Zero detail requests for all 20 out-of-range notes AND for the 5 unselected 2025-08 notes.
+        self.assertEqual(len(detail_ids), 10)
+        self.assertFalse(set(detail_ids) & set(late_ids + early_ids))
+        # Every detail call in collecting is immediately followed by comments for that same note.
+        non_search = [(c[1], c[2]) for c in self.adapter.calls if c[1] in ('detail', 'comments')]
+        for idx, (kind, nid) in enumerate(non_search):
+            if kind == 'detail':
+                self.assertEqual(non_search[idx + 1], ('comments', nid))
+        report = summary(self.store)
+        self.assertEqual(report['precheck_excluded'], 20)
+        self.assertEqual(report['selected'], 10)
+        self.assertEqual(report['settled'], 10)
+
+    async def test_draft_month_drift_rebuckets_and_backfills_original_month(self):
+        july_ids = [oid('2025-07-30T10:00:00', i) for i in range(12)]
+        dec_id = oid('2025-12-30T10:00:00', 99)
+        self.adapter.hits = {self.config.keywords[0]: july_ids + [dec_id]}
+        self.adapter.dates = {i: timestamp('2025-07-30T12:00:00') for i in july_ids}
+        # Pick the first july note to drift into August, and dec_id to drift into 2026-01 (out of range).
+        self.adapter.dates[july_ids[0]] = timestamp('2025-08-03T12:00:00')
+        self.adapter.dates[dec_id] = timestamp('2026-01-02T12:00:00')
+        self.assertEqual(await self.finish(), 'monthly_sampling_complete')
+        report = summary(self.store)
+        july = next(r for r in report['coverage'] if r['month'] == '2025-07')
+        aug = next(r for r in report['coverage'] if r['month'] == '2025-08')
+        self.assertEqual(july['selected'], 10)
+        # If july_ids[0] was drawn into the initial 10, it drifted cleanly into August.
+        row = self.store.db.execute('SELECT month,status,selected FROM monthly_candidates WHERE note_id=?', (july_ids[0],)).fetchone()
+        if row['status'] == 'eligible':
+            self.assertEqual((row['month'], row['selected'], aug['selected']), ('2025-08', 1, 1))
+        dec_row = self.store.db.execute('SELECT status,reason,selected FROM monthly_candidates WHERE note_id=?', (dec_id,)).fetchone()
+        self.assertEqual(tuple(dec_row), ('excluded', 'outside_date_range', 0))
+
+    async def test_duplicate_pages_stop_search_early(self):
+        self.config.keywords = ['重复页词']
+        same_page = [oid('2025-06-01T10:00:00', i) for i in range(5)]
+        async def repeated_search(keyword, page, search_id, sort):
+            self.adapter.record('search')
+            self.adapter.queries.append((keyword, page))
+            return dict(items=[dict(id=i, xsec_token='secret', xsec_source='pc_search') for i in same_page], has_more=True)
+        self.adapter.search = repeated_search
+        self.adapter.dates = {i: timestamp('2025-06-01T10:00:00') for i in same_page}
+        self.assertEqual(await self.finish(), 'monthly_sampling_complete')
+        job = dict(self.store.db.execute('SELECT * FROM monthly_search').fetchone())
+        self.assertEqual((job['page'], job['stop_reason']), (4, 'duplicate_pages'))
+
+    async def test_empty_note_text_excludes_and_replaces_without_pause(self):
+        ids = [oid('2025-05-10T10:00:00', i) for i in range(12)]
+        self.adapter.hits = {self.config.keywords[0]: ids}
+        self.adapter.dates = {i: timestamp('2025-05-10T10:00:00') for i in ids}
+        empty_id = ids[0]
+        original_detail = self.adapter.detail
+        async def detail_with_empty(note_id, token, source):
+            result = await original_detail(note_id, token, source)
+            if note_id == empty_id:
+                result['items'][0]['note_card']['title'] = ''
+                result['items'][0]['note_card']['desc'] = ''
+            return result
+        self.adapter.detail = detail_with_empty
+        self.assertEqual(await self.finish(), 'monthly_sampling_complete')
+        self.assertIsNone(self.store.get('pause'))
+        self.assertEqual(summary(self.store)['selected'], 10)
+        row = self.store.db.execute('SELECT status,reason,selected FROM monthly_candidates WHERE note_id=?', (empty_id,)).fetchone()
+        if row['status'] == 'excluded':
+            self.assertEqual(tuple(row), ('excluded', 'empty_note_text', 0))
+
+    async def test_v1_to_v2_lossless_migration_tightens_pages_and_preserves_verified(self):
+        from xhs_research.monthly import SCHEMA, check_task, _policy_fingerprint
+        old_policy = dict(start_month='2021-11', end_month='2025-12', notes_per_group_month=10, max_search_pages_per_keyword=50)
+        seed = 'deadbeef' * 8
+        with self.store.transaction():
+            for stmt in SCHEMA.replace('stale_pages INTEGER NOT NULL DEFAULT 0,', '').split(';'):
+                if stmt.strip():
+                    self.store.db.execute(stmt)
+            self.store.set('monthly_task', dict(
+                version=1, fingerprint=_policy_fingerprint(self.config, old_policy),
+                policy=old_policy, keywords=self.config.keywords, sort=self.config.sort,
+                seed=seed, phase='discovering', sequence=4, started_at=100.0))
+            for kw in self.config.keywords:
+                self.store.db.execute("INSERT INTO monthly_search(keyword,page,search_id) VALUES(?,5,'sid')", (kw,))
+            verified_id = oid('2025-04-10T10:00:00', 1)
+            late_pending = oid('2026-09-21T16:54:30', 2)
+            inrange_pending = oid('2025-09-10T10:00:00', 3)
+            self.store.db.execute(
+                "INSERT INTO notes(note_id,token,source,found_at,state,detail) VALUES(?,'t','pc_search',1,'monthly_candidate',?)",
+                (verified_id, json.dumps(dict(title='已核验', published_at=timestamp('2025-04-10T10:00:00')))))
+            self.store.db.execute(
+                "INSERT INTO monthly_candidates(note_id,status,month,origin) VALUES(?,'eligible','2025-04','new')", (verified_id,))
+            for pid in (late_pending, inrange_pending):
+                self.store.db.execute(
+                    "INSERT INTO notes(note_id,token,source,found_at,state) VALUES(?,'t','pc_search',1,'monthly_candidate')", (pid,))
+                self.store.db.execute(
+                    "INSERT INTO monthly_candidates(note_id,status,origin) VALUES(?,'pending','new')", (pid,))
+        # Tighten max_search_pages_per_keyword 50 -> 12
+        self.config.monthly_sampling['max_search_pages_per_keyword'] = 12
+        self.reset()
+        # Read-only check_task works before prepare (for `status`).
+        self.assertEqual(check_task(self.store, self.config)['version'], 1)
+        self.engine.prepare_monthly()
+        task = self.store.get('monthly_task')
+        self.assertEqual((task['version'], task['phase'], task['seed']), (2, 'searching', seed))
+        self.assertEqual(task['policy']['max_search_pages_per_keyword'], 12)
+        self.assertEqual(len(list(self.config.state_dir.glob('research.pre-monthly-v2-*.sqlite3'))), 1)
+        self.assertEqual(
+            self.store.db.execute('SELECT status,month FROM monthly_candidates WHERE note_id=?', (verified_id,)).fetchone()[:],
+            ('eligible', '2025-04'))
+        self.assertEqual(
+            self.store.db.execute('SELECT status,reason FROM monthly_candidates WHERE note_id=?', (late_pending,)).fetchone()[:],
+            ('excluded', 'outside_date_range_precheck'))
+        self.assertEqual(
+            self.store.db.execute('SELECT status,month FROM monthly_candidates WHERE note_id=?', (inrange_pending,)).fetchone()[:],
+            ('unverified', '2025-09'))
+        self.assertIn('轻量搜索建池', progress_description(self.store))
+        # Once migrated to v2, changing max_search_pages_per_keyword again is rejected.
+        self.config.monthly_sampling['max_search_pages_per_keyword'] = 8
+        with self.assertRaises(SetupError):
+            check_task(self.store, self.config)
+
+    def test_extract_objectid_and_precheck_boundaries(self):
+        self.assertIsNone(extract_objectid_timestamp('not-an-oid'))
+        self.assertIsNone(precheck_month('n0', DEFAULT_POLICY))
+        self.assertEqual(precheck_month(oid('2026-01-01T00:00:00', 1), DEFAULT_POLICY), ('2026-01', 'excluded', 'outside_date_range_precheck'))
+        self.assertEqual(precheck_month(oid('2025-12-31T23:59:59', 2), DEFAULT_POLICY), ('2025-12', 'unverified', ''))
+        # Inside 60-day pre-start draft buffer maps conservatively to start_month.
+        self.assertEqual(precheck_month(oid('2021-10-01T00:00:00', 3), DEFAULT_POLICY), ('2021-11', 'unverified', ''))
+        # Far earlier than start_month - 60 days is excluded with 0 requests.
+        self.assertEqual(precheck_month(oid('2021-01-01T00:00:00', 4), DEFAULT_POLICY), ('2021-01', 'excluded', 'outside_date_range_precheck'))
 
 
 if __name__ == '__main__':

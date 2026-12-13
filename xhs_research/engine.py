@@ -129,8 +129,9 @@ class Engine:
                     comments, cursor, more = self.validate("comments", comments_page, raw, note_id)
                     self.store.save_comments_page(note_id, note["cursor"], cursor, comments, more, self.clock.now(), self.config)
                     self.progress("已保存一页评论；完成笔记数：%s" % self.store.complete_count())
-                except Unavailable:
-                    self.store.mark_note(note_id, "unavailable", "note_unavailable", self.clock.now())
+                except Unavailable as exc:
+                    reason = "empty_note_text" if str(exc) == "empty_note_text" else "note_unavailable"
+                    self.store.mark_note(note_id, "unavailable", reason, self.clock.now())
                 except StaleLink:
                     self.store.mark_note(note_id, "needs_link", "link_expired", self.clock.now())
         except ProtocolError as exc:

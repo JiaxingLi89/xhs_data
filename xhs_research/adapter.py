@@ -13,7 +13,7 @@ from .errors import (AuthExpired, BrowserDisconnected, NetworkFailure, ProtocolE
                      RiskBlocked, SetupError, StaleLink, Unavailable)
 from .mediacrawler_protocol import auth_request, comments_request, detail_request, search_request
 from .browser_diagnostics import record_network_failure, record_restriction
-from .runtime import local_day
+from .runtime import local_day, restrict_permissions
 from .validation import authenticated
 
 
@@ -84,7 +84,10 @@ def _classify_response(status, headers, body, now, request_kind):
         raise ProtocolError("unexpected_response_format")
     code = str(body.get("code", ""))
     message = str(body.get("msg", ""))
-    if code in {"300011", "300012"} or any(s in message for s in ["访问受限", "安全验证", "请求频繁", "访问频繁"]):
+    if code in {"300011", "300012"} or any(s in message for s in [
+        "访问受限", "安全验证", "请求频繁", "访问频繁",
+        "账号异常", "操作异常", "行为异常", "环境异常", "异常操作",
+    ]):
         raise RiskBlocked("platform_security_restriction")
     if request_kind == "auth_check" and code == "-104" and body.get("success") is False:
         raise ProtocolError("platform_business_error")
@@ -117,13 +120,13 @@ class MediaCrawlerAdapter:
     async def open(self):
         problems = live_dependencies()
         if problems:
-            raise SetupError(" ".join(problems) + " 运行 python3.12 scripts/setup_live.py 安装。")
+            raise SetupError(" ".join(problems) + " 运行 python scripts/setup_live.py 安装。")
         from playwright.async_api import async_playwright
         from xhshow import Xhshow
         self.signer = Xhshow()
-        profile = self.config.state_dir / "browser-profile"
+        profile = self.config.browser_profile
         profile.mkdir(parents=True, exist_ok=True, mode=0o700)
-        os.chmod(profile, 0o700)
+        restrict_permissions(profile, 0o700)
         self.playwright = await async_playwright().start()
         try:
             options = {"user_data_dir": str(profile), "headless": False, "chromium_sandbox": True}
@@ -268,7 +271,10 @@ class MediaCrawlerAdapter:
         self._check_browser()
         try:
             text = await self.page.locator("body").inner_text(timeout=3000)
-            if any(term in text for term in ["请通过验证", "访问受限", "安全验证"]):
+            if any(term in text for term in [
+                "请通过验证", "访问受限", "安全验证",
+                "账号异常", "操作异常", "行为异常", "环境异常",
+            ]):
                 raise RiskBlocked("manual_verification_required")
             if await self.page.locator(VISIBLE_LOGIN_PROMPT).count():
                 return False

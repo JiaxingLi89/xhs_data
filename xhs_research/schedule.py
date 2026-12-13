@@ -8,6 +8,7 @@ from zoneinfo import ZoneInfo
 
 from .adapter import live_dependencies
 from .errors import SetupError, StopRun
+from .platform_env import venv_python
 
 
 def scheduled_slot(now, config, store):
@@ -24,7 +25,7 @@ def create_schedule(config_path, config, install=False):
     directory = config.root / "schedule"
     directory.mkdir(exist_ok=True, mode=0o700)
     # Prefer the prepared environment, never pin a missing Python executable.
-    prepared = config.root / ".venv" / "bin" / "python"
+    prepared = venv_python(config.root)
     python = str(prepared if prepared.exists() else Path(sys.executable).absolute())
     label = "local.xhs-research." + __import__("hashlib").sha256(str(config.root).encode()).hexdigest()[:8]
     path = directory / (label + ".plist")
@@ -35,7 +36,7 @@ def create_schedule(config_path, config, install=False):
     path.write_bytes(plistlib.dumps(payload))
     if install:
         if sys.platform != "darwin":
-            raise SetupError("自动安装目前支持 macOS launchd。")
+            raise SetupError("自动安装仅支持 macOS launchd；Windows/Linux 请直接使用 auto_restart_batches 配合 active_hours（Linux 亦可自行配置 cron）。")
         if live_dependencies():
             raise SetupError("先使用实采虚拟环境完成 doctor 检查，再安装定时任务。")
         actual = datetime.now().astimezone().utcoffset()

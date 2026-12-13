@@ -1,7 +1,7 @@
 """Validate responses and select research fields. Never persist full platform responses."""
 import re
 
-from .errors import AuthExpired, ProtocolError
+from .errors import AuthExpired, ProtocolError, Unavailable
 
 
 def identifier(value):
@@ -55,8 +55,10 @@ def note_detail(data, expected_id):
     if actual and str(actual) != expected_id:
         raise ProtocolError("detail_id_mismatch")
     title, desc = card.get("title", ""), card.get("desc", "")
-    if not isinstance(title, str) or not isinstance(desc, str) or not (title or desc):
-        raise ProtocolError("empty_note_text")
+    if not isinstance(title, str) or not isinstance(desc, str):
+        raise ProtocolError("invalid_note_text")
+    if not (title or desc):
+        raise Unavailable("empty_note_text")
     counts = card.get("interact_info", {})
     if not isinstance(counts, dict):
         raise ProtocolError("invalid_interactions")

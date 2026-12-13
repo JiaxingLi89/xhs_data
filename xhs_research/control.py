@@ -8,7 +8,16 @@ from zoneinfo import ZoneInfo
 
 from .errors import (AuthExpired, BrowserDisconnected, NetworkFailure, ProtocolError,
                      RiskBlocked, StaleLink, StopRun, Unavailable)
-from .runtime import local_day, next_midnight
+from .runtime import is_within_active_hours, local_day, next_midnight
+
+
+def pacing_interval(pacing, kind, rng=random):
+    """Delay after a request of this kind: skewed towards the short end, occasional long pause."""
+    low, high = pacing["interval_seconds"].get(kind) or pacing["interval_seconds"]["detail"]
+    delay = low + (high - low) * rng.betavariate(1.6, 2.6)
+    if rng.random() < pacing.get("long_pause_probability", 0):
+        delay = max(delay, rng.uniform(*pacing["long_pause_seconds"]))
+    return delay
 
 
 class RequestGate:
@@ -21,19 +30,40 @@ class RequestGate:
         self.run_requests = 0
         self.day = local_day(clock.now(), config.timezone)
         self.deadline = clock.now() + config.run_timeout_seconds
+        self.session_request_cap = None
+        pacing = getattr(config, "session_pacing", None)
+        if pacing is not None and not config.continuous_daily:
+            # One gate == one batch == one browsing session; the batch supervisor rests between them.
+            self.deadline = min(self.deadline, clock.now() + random.uniform(*pacing["session_minutes"]) * 60)
+            self.session_request_cap = random.randint(*pacing["requests_per_session"])
         if config.continuous_daily:
             self.deadline = float("inf")
         elif config.quota_mode == "daily":
             self.deadline = min(self.deadline, next_midnight(clock.now(), config.timezone))
 
+    @property
+    def request_limit(self):
+        if self.session_request_cap is None:
+            return self.config.requests_per_run
+        return min(self.config.requests_per_run, self.session_request_cap)
+
+    def next_interval(self, kind):
+        pacing = getattr(self.config, "session_pacing", None)
+        if pacing is None:
+            return random.uniform(*self.config.request_interval_seconds)
+        return pacing_interval(pacing, kind)
+
     def preflight(self):
         now = self.clock.now()
+        self.store.touch_run(now)
         self.store.check_pause(now)
+        if self.config.active_hours is not None and not is_within_active_hours(now, self.config.active_hours, self.config.timezone):
+            raise StopRun("outside_active_hours")
         if self.config.continuous_daily:
             return  # The asynchronous request wait handles daily quota exhaustion.
         if now >= self.deadline or (self.config.quota_mode == "daily" and local_day(now, self.config.timezone) != self.day):
             raise StopRun("run_window_finished")
-        if self.run_requests >= self.config.requests_per_run:
+        if self.run_requests >= self.request_limit:
             raise StopRun("per_run_request_limit")
         self.store.check_request_budget(now, local_day(now, self.config.timezone), self.config)
 
@@ -58,12 +88,17 @@ class RequestGate:
             if self.clock.now() + remaining >= self.deadline:
                 raise StopRun("run_window_finished")
             expected = datetime.fromtimestamp(self.clock.now() + remaining, ZoneInfo(self.config.timezone))
+            if self.config.monthly_sampling is not None:
+                from .monthly import progress_description
+                status_text = progress_description(self.store) or ("数据库中按当前规则完成的笔记：%d篇。" % self.store.complete_count())
+            else:
+                status_text = "数据库中按当前规则完成的笔记：%d篇。" % self.store.complete_count()
             self.progress("当前步骤：等待%s；剩余约%d秒，预计%s（%s）继续。"
                           "这是程序设置的请求间隔，不是平台限流通知。"
-                          "请求时间与配额已保存；数据库中按当前规则完成的笔记：%d篇。"
+                          "请求时间与配额已保存；%s"
                           "请保持浏览器与终端打开。" %
                           (label, math.ceil(remaining), expected.strftime("%H:%M:%S"),
-                           self.config.timezone, self.store.complete_count()))
+                           self.config.timezone, status_text))
             await self.clock.sleep(min(30, remaining))
 
     async def call(self, kind, operation, note_id=None, key="", *, is_ready=None):
@@ -82,7 +117,7 @@ class RequestGate:
                 return False
             self.preflight()
         now = self.clock.now()
-        interval = random.uniform(*self.config.request_interval_seconds)
+        interval = self.next_interval(kind)
         request_id = self.store.reserve_request(local_day(now, self.config.timezone), now, kind, note_id, self.config, now + interval)
         self.run_requests += 1
         if note_id:
