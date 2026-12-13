@@ -18,7 +18,9 @@ RESTART_REASONS = {'per_run_request_limit', 'per_run_note_limit',
                    'outside_active_hours'}
 
 
-def wake_existing(directory):
+def wake_existing(directory, command='wake'):
+    if command not in {'wake', 'halt'}:
+        raise ValueError(command)
     client = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     client.settimeout(3)
     try:
@@ -27,7 +29,7 @@ def wake_existing(directory):
         if type(port) is not int or not 1 <= port <= 65535 or not isinstance(token, str) or len(token) != 64:
             return False
         client.connect(('127.0.0.1', port))
-        client.sendall((token + ' wake\n').encode('ascii'))
+        client.sendall((token + ' ' + command + '\n').encode('ascii'))
         reply = client.recv(4096).decode()
         if not reply:
             return False
@@ -42,6 +44,7 @@ def wake_existing(directory):
 async def automatic_collect(config, store, command, collect, clock=None):
     clock = clock or Clock()
     wake = asyncio.Event()
+    halted = asyncio.Event()
     state = {'state': 'running', 'pid': os.getpid(), 'last_reason': None, 'next_start_at': None}
     token = secrets.token_hex(32)
 
@@ -52,9 +55,13 @@ async def automatic_collect(config, store, command, collect, clock=None):
     async def handle(reader, writer):
         try:
             request = await asyncio.wait_for(reader.readline(), 2)
-            if not secrets.compare_digest(request, (token + ' wake\n').encode('ascii')):
+            if secrets.compare_digest(request, (token + ' halt\n').encode('ascii')):
+                halted.set()
+                wake.set()
+                reply = '已通知采集程序停止；不会再开始新批次。'
+            elif not secrets.compare_digest(request, (token + ' wake\n').encode('ascii')):
                 return
-            if state['state'] == 'waiting':
+            elif state['state'] == 'waiting':
                 wake.set()
                 reply = '已请求立即继续；每日额度、活跃时段、请求间隔和异常暂停仍然有效。'
             else:
@@ -80,6 +87,11 @@ async def automatic_collect(config, store, command, collect, clock=None):
         os.replace(temporary, path)
         while True:
             wake.clear()
+            halt = store.risk_halt_state()
+            if halted.is_set() or halt:
+                publish(last_reason='risk_halt:' + (halt or {}).get('reason', 'manual_account_warning'))
+                print('存在平台风控停止记录，不再开始新批次。')
+                break
             publish(state='running', next_start_at=None)
             reason = await collect(config, store, command)
             command = 'run'
@@ -102,6 +114,8 @@ async def automatic_collect(config, store, command, collect, clock=None):
             publish(state='waiting', next_start_at=max(rest_until, quota_until, active_until))
             print('本批已保存，自动继续时间：' + datetime.fromtimestamp(state['next_start_at'], ZoneInfo(config.timezone)).isoformat() + '；再次运行 run 可提前结束批次休息。')
             while True:
+                if halted.is_set() or store.risk_halt_state():
+                    break
                 if wake.is_set():
                     wake.clear()
                     rest_until = clock.now()

@@ -267,8 +267,11 @@ class CollectorTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(StopRun):
             await self.session.ensure_ready()
         self.assertEqual(len(self.adapter.calls), count)
-        self.store.resume(self.clock.now())
+        with self.assertRaisesRegex(StopRun, "risk_halt_requires_acknowledgement"):
+            self.store.resume(self.clock.now())
+        self.store.resume(self.clock.now(), acknowledge_risk=True)
         self.assertIsNone(self.store.get("pause"))
+        self.assertIsNone(self.store.risk_halt_state())
 
     async def test_repeated_cursor_marks_partial_sample_and_stops_paging(self):
         self.seed(1)

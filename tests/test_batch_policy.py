@@ -58,11 +58,15 @@ class BatchPolicyTests(unittest.IsolatedAsyncioTestCase):
         self.store.set("pause", dict(reason="browser_page_restricted", since=1000, until=87400))
         self.store.migrate_browser_cooldown()
         self.assertEqual(self.store.get("pause")["until"], 8200)
-        with self.assertRaisesRegex(StopRun, "cooldown_not_finished"):
+        with self.assertRaisesRegex(StopRun, "risk_halt_requires_acknowledgement"):
             self.store.resume(8199)
-        with self.assertRaisesRegex(StopRun, "paused"):
+        with self.assertRaisesRegex(StopRun, "cooldown_not_finished"):
+            self.store.resume(8199, acknowledge_risk=True)
+        with self.assertRaisesRegex(StopRun, "risk_halt:browser_page_restricted"):
             self.store.check_pause(8201)
-        self.store.resume(8201)
+        with self.assertRaisesRegex(StopRun, "risk_halt_requires_acknowledgement"):
+            self.store.resume(8201)
+        self.store.resume(8201, acknowledge_risk=True)
         self.store.set("pause", dict(reason="browser_page_restricted", since=9000, until=20000))
         self.store.migrate_browser_cooldown()
         self.assertEqual(self.store.get("pause")["until"], 20000)

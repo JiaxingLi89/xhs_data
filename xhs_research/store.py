@@ -13,6 +13,14 @@ from .errors import ProtocolError, StopRun
 from .mediacrawler_protocol import new_search_id
 from .runtime import local_day, next_midnight, process_lock, restrict_permissions
 
+# Platform risk signals. Once any of these is seen, collection stays halted until a
+# person explicitly acknowledges it; an ordinary resume is not enough.
+RISK_REASONS = frozenset({
+    "rate_limited", "verification_or_access_restriction", "platform_security_restriction",
+    "browser_page_restricted", "manual_verification_required", "manual_account_warning",
+    "access_restricted",
+})
+
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -178,17 +186,49 @@ class Store(IdentityStoreMixin):
             self.set("last_protocol_error", {**diagnostic, "at": now})
             self.pause(now, "protocol_error")
 
+    def risk_halt_state(self):
+        """Current risk halt; legacy databases with a risk pause count as halted (read-only)."""
+        halt = self.get("risk_halt")
+        if halt:
+            return halt
+        pause = self.get("pause") or {}
+        if pause.get("reason") in RISK_REASONS:
+            return {"reason": pause["reason"], "since": pause.get("since"), "last_at": pause.get("since"),
+                    "count": 1, "legacy": True}
+        return None
+
+    def halt_for_risk(self, now, reason, until=0):
+        reason = str(reason)
+        previous = self.get("risk_halt")
+        if previous and previous.get("reason") == reason and now - previous.get("last_at", 0) < 5:
+            # Same incident reported again by an outer handler: keep one count.
+            self.pause(now, reason, until)
+            return
+        previous = previous or {"since": now, "count": 0}
+        self.set("risk_halt", {**previous, "reason": reason, "last_at": now, "count": previous["count"] + 1})
+        self.event(now, "risk_halt:" + reason)
+        self.pause(now, reason, until)
+
     def check_pause(self, now):
+        halt = self.risk_halt_state()
+        if halt:
+            raise StopRun("risk_halt:" + halt["reason"])
         pause = self.get("pause")
         if pause:
             raise StopRun("paused:" + pause["reason"])
         if now < self.get("network_until", 0):
             raise StopRun("network_backoff")
 
-    def resume(self, now):
+    def resume(self, now, *, acknowledge_risk=False):
+        halted = self.risk_halt_state() is not None
+        if halted and not acknowledge_risk:
+            raise StopRun("risk_halt_requires_acknowledgement")
         pause = self.get("pause")
         if pause and now < pause.get("until", 0):
             raise StopRun("cooldown_not_finished")
+        if halted:
+            self.set("risk_halt", None)
+            self.event(now, "risk_halt_acknowledged")
         self.set("pause", None)
         self.set("network_until", 0)
         self.set("network_streak", 0)
@@ -417,6 +457,7 @@ class Store(IdentityStoreMixin):
                 "notes_touched_today": self.count_daily_notes(day), "page_requests_today": traffic[0] if traffic else 0,
                 "identity_backfill": self.identity_status(),
                 "last_protocol_error": self.get("last_protocol_error"),
-                "pause": self.get("pause"), "network_until": self.get("network_until", 0),
+                "pause": self.get("pause"), "risk_halt": self.risk_halt_state(),
+                "network_until": self.get("network_until", 0),
                 "auth_waiting": self.get("auth_waiting", False), "next_request_at": self.get("next_request_at", 0)}
 

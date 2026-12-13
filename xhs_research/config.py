@@ -101,6 +101,9 @@ class Config:
             validate_policy(self.monthly_sampling)
         if type(self.auto_restart_batches) is not bool or (self.auto_restart_batches and (self.continuous_daily or self.quota_mode != "daily")):
             raise ValueError("auto_restart_batches requires non-continuous daily mode")
+        if self.auto_restart_batches and self.active_hours is None:
+            # No unattended round-the-clock loop: automatic batches need a daytime window.
+            raise ValueError("auto_restart_batches requires active_hours")
         bounds = self.batch_rest_seconds
         if not isinstance(bounds, list) or len(bounds) != 2 or any(type(v) is not int for v in bounds) or not 1 <= bounds[0] <= bounds[1]:
             raise ValueError("batch_rest_seconds")

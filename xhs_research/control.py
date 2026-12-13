@@ -126,7 +126,7 @@ class RequestGate:
             result = await operation()
         except RiskBlocked as exc:
             self.store.finish_request(request_id, "risk")
-            self.store.pause(self.clock.now(), str(exc), self.clock.now() + exc.cooldown)
+            self.store.halt_for_risk(self.clock.now(), str(exc), self.clock.now() + exc.cooldown)
             raise
         except NetworkFailure:
             self.store.finish_request(request_id, "network")
@@ -233,7 +233,7 @@ class SessionManager:
                         return
                     self.notify("网页登录状态已变化，继续等待手机确认。")
             except RiskBlocked as exc:
-                self.store.pause(self.clock.now(), str(exc), self.clock.now() + exc.cooldown)
+                self.store.halt_for_risk(self.clock.now(), str(exc), self.clock.now() + exc.cooldown)
                 raise
             except AuthExpired as exc:
                 raise StopRun("login_not_confirmed") from exc

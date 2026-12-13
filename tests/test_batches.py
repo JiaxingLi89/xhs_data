@@ -41,10 +41,12 @@ class AutomaticTests(unittest.IsolatedAsyncioTestCase):
                 store.close()
 
     def test_configuration(self):
-        Config(auto_restart_batches=True).validate()
+        Config(auto_restart_batches=True, active_hours=[7, 23]).validate()
+        with self.assertRaises(ValueError):
+            Config(auto_restart_batches=True).validate()
         for kwargs in ({'continuous_daily': True}, {'quota_mode': 'rolling'}, {'batch_rest_seconds': [0, 1]}):
             with self.assertRaises(ValueError):
-                Config(auto_restart_batches=True, **kwargs).validate()
+                Config(auto_restart_batches=True, active_hours=[7, 23], **kwargs).validate()
 
     async def test_manual_wake_and_daily_quota(self):
         from xhs_research.runtime import next_midnight

@@ -125,13 +125,15 @@ class RollingTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(RiskBlocked):
             await self.gate.call('auth_check', self.adapter.check_auth)
         self.new_batch()
-        with self.assertRaisesRegex(StopRun, 'paused'):
+        with self.assertRaisesRegex(StopRun, 'risk_halt:test_restriction'):
             self.gate.preflight()
         self.assertEqual(self.store.rolling_usage(self.clock.now())['used'], 3)
-        with self.assertRaises(StopRun):
-            self.store.resume(self.clock.now())
+        with self.assertRaisesRegex(StopRun, 'cooldown_not_finished'):
+            self.store.resume(self.clock.now(), acknowledge_risk=True)
         self.clock.timestamp += 3600
-        self.store.resume(self.clock.now())
+        with self.assertRaisesRegex(StopRun, 'risk_halt_requires_acknowledgement'):
+            self.store.resume(self.clock.now())
+        self.store.resume(self.clock.now(), acknowledge_risk=True)
         self.assertEqual(self.store.rolling_usage(self.clock.now())['used'], 3)
 
     async def test_resume_partial_comments_next_batch(self):

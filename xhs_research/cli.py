@@ -106,8 +106,35 @@ def quota_report(store, config, now):
     return report
 
 
+RISK_HALT_MESSAGE = ("平台已发出风控信号（%s）。采集已停止，不会自动恢复。"
+                     "请勿更换账号或网络继续运行；确认账号状态后，才能用 resume --acknowledge-risk 解除。")
+RISK_ACK_PHRASE = "我已确认账号状态"
+
+
+def acknowledge_risk_resume(store, now, read=None):
+    if read is None:
+        read = input
+    halt = store.risk_halt_state()
+    if halt:
+        print("风控停止记录：" + json.dumps(halt, ensure_ascii=False))
+        print("平台已经发出过风控或违规信号。继续采集可能导致账号被封禁。")
+        try:
+            typed = read("如已确认账号状态、仍要解除，请输入「%s」：" % RISK_ACK_PHRASE)
+        except EOFError:
+            typed = ""
+        if typed.strip() != RISK_ACK_PHRASE:
+            raise StopRun("risk_acknowledgement_mismatch")
+    store.resume(now, acknowledge_risk=True)
+
+
 def stop_description(reason):
+    if reason.startswith("risk_halt:"):
+        return ("平台曾发出风控信号（%s），采集已停止且不会自动恢复。请勿更换账号或网络继续运行；"
+                "确认账号状态后，才能用 resume --acknowledge-risk 解除" % reason.split(":", 1)[1])
     return {
+        "risk_halt_requires_acknowledgement": "存在平台风控停止记录，普通 resume 不能解除。确认账号状态后请使用 resume --acknowledge-risk",
+        "risk_acknowledgement_mismatch": "确认短语不一致，风控停止状态未解除",
+        "cooldown_not_finished": "冷却时间尚未结束，请稍后再解除",
         "per_run_note_limit": "本批笔记处理名额已用完",
         "per_run_request_limit": "本批请求额度已用完",
         "rolling_request_limit": "最近24小时请求额度已用完",
@@ -216,8 +243,8 @@ async def collect(config, store, command, scheduled=False):
         print("任务已保存：" + (saved_pause or stop_description(reason)))
     except RiskBlocked as exc:
         reason = "访问受限：" + str(exc)
-        store.pause(clock.now(), str(exc), clock.now() + exc.cooldown)
-        notify("采集已暂停：" + str(exc) + "。请检查账号，冷却结束后使用 resume。")
+        store.halt_for_risk(clock.now(), str(exc), clock.now() + exc.cooldown)
+        notify(RISK_HALT_MESSAGE % str(exc))
     except NetworkFailure:
         reason = "网络或浏览器连接中断"
         store.set("network_until", max(store.get("network_until", 0), clock.now() + config.network_retry_seconds))
@@ -308,11 +335,14 @@ def main(argv=None):
     run = sub.add_parser("run", help="执行一次低频采集")
     run.add_argument("--scheduled", action="store_true", help="由定时任务调用，跳过错过的时段")
     for name, help_text in [("login", "手动打开登录流程，成功后自动续采"), ("status", "查看任务与配额"),
-                            ("resume", "人工检查后解除暂停，不清除未结束的冷却"),
                             ("export", "导出CSV、Excel和采样说明"), ("doctor", "检查环境，不访问小红书"),
                             ("demo", "执行隔离的离线模拟，不访问网络"),
+                            ("halt", "账号收到违规预警时登记并停止采集（不访问小红书）"),
                             ("browser", "选择 Chrome、Edge 或 Chromium，保留采集进度")]:
         sub.add_parser(name, help=help_text)
+    resume = sub.add_parser("resume", help="人工检查后解除暂停，不清除未结束的冷却")
+    resume.add_argument("--acknowledge-risk", action="store_true",
+                        help="确认已知晓平台风控/违规信号后解除风控停止（需输入确认短语）")
     schedule = sub.add_parser("schedule", help="生成本地定时配置（macOS launchd）")
     schedule.add_argument("--install", action="store_true", help="依赖就绪后加载到用户定时会话")
     sub.add_parser('classify', help='离线初筛商业推广线索')
@@ -342,6 +372,17 @@ def main(argv=None):
             problems = environment_issues(config.browser_channel, config.timezone) + live_dependencies() + verify_snapshot(Path(__file__).resolve().parents[1])
             if problems:
                 raise SetupError(" ".join(problems))
+        if args.command == "halt":
+            store = Store(config.state_dir)
+            try:
+                store.halt_for_risk(Clock().now(), "manual_account_warning")
+            finally:
+                store.close()
+            from .batches import wake_existing
+            wake_existing(config.state_dir, "halt")
+            print("已登记账号违规预警，采集已停止。正在运行的批次会在下一次请求前停下，不会再开始新批次。")
+            print("请勿更换账号或网络继续运行。")
+            return 0
         if args.command in {"status", "export"}:
             store = Store(config.state_dir)
             try:
@@ -369,7 +410,10 @@ def main(argv=None):
                 elif args.command == 'review-import':
                     print('已更新%d篇人工复核。' % review_import(store, args.path, Clock().now()))
                 elif args.command == "resume":
-                    store.resume(Clock().now())
+                    if args.acknowledge_risk:
+                        acknowledge_risk_resume(store, Clock().now())
+                    else:
+                        store.resume(Clock().now())
                     next_command = "login" if store.get("auth_waiting", False) else "run"
                     print(f"暂停已解除，使用 {next_command} 从已保存的进度继续。")
                 elif args.command == "promote":

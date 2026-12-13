@@ -279,7 +279,7 @@ class TransportTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(self.store.get("pause")["reason"], "platform_security_restriction")
                 self.assertTrue(self.adapter.context.request.response.disposed)
                 self.assertNotIn("secret server detail", str(self.store.status(self.gate.day)))
-                self.store.resume(self.clock.now())
+                self.store.resume(self.clock.now(), acknowledge_risk=True)
 
     async def test_dom_challenge_during_login_is_persistently_paused(self):
         adapter = DemoAdapter(self.clock, authenticated=False)
